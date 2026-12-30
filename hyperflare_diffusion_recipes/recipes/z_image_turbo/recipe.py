@@ -9,16 +9,18 @@ memory planning run offline without a CUDA runtime.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import MappingProxyType
 
 from ignition.declaration import Checkpoint, RankCosts, RankUsage, Recipe
-from ignition.parameters import ParameterScope, RecipeParameters, param
+from ignition.errors import UsageError
+from ignition.parameters import ParameterContext, ParameterScope, RecipeParameters, param
 from ignition.preparation.bootstrap import common_preparation_kwargs
 
 from hyperflare_diffusion_recipes.parameters import (
     PROMPT_ENCODER_JINJA,
     DiffusionResolutionsParameters,
+    align_up,
     estimate_diffusion_state_row_bytes,
 )
 
@@ -33,12 +35,35 @@ LATENT_CHANNELS = 16
 TEXT_EMBED_DIM = 2560
 DEFAULT_MAX_TEXT_TOKENS = 512
 MAX_TEXT_TOKENS = 1024
+DEFAULT_WEIGHT_QUANT = "bf16"
+WEIGHT_QUANT_CHOICES: tuple[str, ...] = ("bf16", "q4_0", "q4_g128")
+DEFAULT_VAE_DTYPE = "bfloat16"
+VAE_DTYPE_CHOICES: tuple[str, ...] = ("bfloat16", "float32")
+DEFAULT_ATTENTION_BACKEND = "sdpa"
+ATTENTION_BACKEND_CHOICES: tuple[str, ...] = ("sdpa", "sage")
 
 # Exact safetensors bytes in Tongyi-MAI/Z-Image-Turbo:
 # text_encoder (8,044,982,000) + transformer (24,619,690,888) + vae (167,666,902).
 _Z_IMAGE_TURBO_STORED_BYTES = 32_832_339_790
 # Single-GPU BF16 resident weights after dropping Qwen3 final layer/norm and VAE encoder.
 _Z_IMAGE_TURBO_DEVICE_BYTES = 32_600_000_000
+
+# Exact SM87 Q4_0 / Q4_G128 resident weight breakdown for Tongyi-MAI/Z-Image-Turbo:
+# - ZImageTransformer2DModel (30 main + 2 noise_refiner + 2 context_refiner blocks quantized;
+#   all_x_embedder, all_final_layer, t_embedder, cap_embedder, norms, biases in BF16):
+#   3,480,643,712 B in Q4_0; 3,192,735,872 B in Q4_G128.
+# - Qwen3-4B layers 0..34 (quantized attention/MLP linears + BF16 norms; layer 35 and final norm dropped):
+#   1,987,345,920 B in Q4_0; 1,821,765,120 B in Q4_G128.
+# - Qwen3-4B embed_tokens (151,936 x 2,560) in Q4_0: 218,787,840 B.
+# - AutoencoderKL decoder (encoder dropped): 99,090,950 B in BF16 (198,181,900 B in FP32).
+_Z_IMAGE_TURBO_DIT_Q4_BYTES = 3_480_643_712
+_Z_IMAGE_TURBO_TEXT_LAYERS_Q4_BYTES = 1_987_345_920
+_Z_IMAGE_TURBO_DIT_Q4G128_BYTES = 3_192_735_872
+_Z_IMAGE_TURBO_TEXT_LAYERS_Q4G128_BYTES = 1_821_765_120
+_Z_IMAGE_TURBO_EMBED_Q4_BYTES = 218_787_840
+_Z_IMAGE_TURBO_VAE_DECODER_BF16_BYTES = 99_090_950
+_Z_IMAGE_TURBO_VAE_DECODER_FP32_BYTES = 198_181_900
+_Z_IMAGE_TURBO_Q4_GRAPH_OVERHEAD_BYTES = 160 << 20
 
 # Worst-case default slot row size at 1536x1024 (6,144 packed 2x2 patches of 16 channels = 64 FP32 values)
 # plus 512 BF16 prompt embedding vectors of width 2,560.
@@ -93,6 +118,45 @@ class ZImageTurboParameters(RecipeParameters):
         help="maximum chat-templated prompt tokens encoded by Qwen3 penultimate layer",
         status_label=lambda v: f"max text tokens {v}",
     )
+    weight_quant: str = param(
+        DEFAULT_WEIGHT_QUANT,
+        flag="--weight-quant",
+        group="diffusion options",
+        metavar="MODE",
+        choices=WEIGHT_QUANT_CHOICES,
+        manifest_key="weight_quant",
+        dict_key="weight_quant",
+        scope=ParameterScope.COMBINE,
+        repro_always=True,
+        help="transformer and text-encoder linear weight format: bf16 (default), q4_0 (SM87 4-bit g32), or q4_g128 (SM87 4-bit g128 INT8 TC)",
+        status_label=lambda v: f"weight quant {v}",
+    )
+    vae_dtype: str = param(
+        DEFAULT_VAE_DTYPE,
+        flag="--vae-dtype",
+        group="diffusion options",
+        metavar="DTYPE",
+        choices=VAE_DTYPE_CHOICES,
+        manifest_key="vae_dtype",
+        dict_key="vae_dtype",
+        scope=ParameterScope.COMBINE,
+        repro_always=True,
+        help="AutoencoderKL VAE decoder weight and activation dtype: bfloat16 (default) or float32",
+        status_label=lambda v: f"vae {v}",
+    )
+    attention_backend: str = param(
+        DEFAULT_ATTENTION_BACKEND,
+        flag="--attention-backend",
+        group="diffusion options",
+        metavar="BACKEND",
+        choices=ATTENTION_BACKEND_CHOICES,
+        manifest_key="attention_backend",
+        dict_key="attention_backend",
+        scope=ParameterScope.COMBINE,
+        repro_always=True,
+        help="DiT attention backend: sdpa (default) or sage (SM87 SageAttention v1 for S>=4096 with SDPA fallback)",
+        status_label=lambda v: f"attn {v}" if v != DEFAULT_ATTENTION_BACKEND else "",
+    )
     shift: float = param(
         DEFAULT_SHIFT,
         cli=False,
@@ -109,6 +173,78 @@ class ZImageTurboParameters(RecipeParameters):
         dict_key="prompt_encoder",
         scope=ParameterScope.COMBINE,
     )
+
+    def validate(self, context: ParameterContext) -> None:
+        super().validate(context)
+        if self.weight_quant not in WEIGHT_QUANT_CHOICES:
+            raise UsageError(
+                f"z-image-turbo weight_quant must be one of {WEIGHT_QUANT_CHOICES}, got {self.weight_quant!r}"
+            )
+        if self.vae_dtype not in VAE_DTYPE_CHOICES:
+            raise UsageError(
+                f"z-image-turbo vae_dtype must be one of {VAE_DTYPE_CHOICES}, got {self.vae_dtype!r}"
+            )
+        if self.attention_backend not in ATTENTION_BACKEND_CHOICES:
+            raise UsageError(
+                f"z-image-turbo attention_backend must be one of {ATTENTION_BACKEND_CHOICES}, "
+                f"got {self.attention_backend!r}"
+            )
+
+    def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
+        """Adjust planned resident weight bytes for quantized linears and VAE dtype."""
+        del context
+        if self.weight_quant in ("q4_0", "q4_g128"):
+            vae_bytes = (
+                _Z_IMAGE_TURBO_VAE_DECODER_BF16_BYTES
+                if self.vae_dtype == "bfloat16"
+                else _Z_IMAGE_TURBO_VAE_DECODER_FP32_BYTES
+            )
+            dit_bytes = (
+                _Z_IMAGE_TURBO_DIT_Q4G128_BYTES
+                if self.weight_quant == "q4_g128"
+                else _Z_IMAGE_TURBO_DIT_Q4_BYTES
+            )
+            text_bytes = (
+                _Z_IMAGE_TURBO_TEXT_LAYERS_Q4G128_BYTES
+                if self.weight_quant == "q4_g128"
+                else _Z_IMAGE_TURBO_TEXT_LAYERS_Q4_BYTES
+            )
+            return dit_bytes + text_bytes + _Z_IMAGE_TURBO_EMBED_Q4_BYTES + vae_bytes
+
+        adjusted = weights_bytes
+        if self.vae_dtype == "float32":
+            adjusted += _Z_IMAGE_TURBO_VAE_DECODER_FP32_BYTES - _Z_IMAGE_TURBO_VAE_DECODER_BF16_BYTES
+        return adjusted
+
+    def adjust_rank_costs(self, costs: RankCosts, context: ParameterContext) -> RankCosts:
+        """Adjust per-slot state row bytes and shared graph pool bytes for configured canvases."""
+        del context
+        parsed = self.resolutions.parsed()
+        max_patches = max(
+            (res.width // CANVAS_MULTIPLE) * (res.height // CANVAS_MULTIPLE)
+            for res in parsed
+        )
+        state_row_bytes = estimate_diffusion_state_row_bytes(
+            prompt_shape=(self.max_text_tokens, TEXT_EMBED_DIM),
+            latent_shape=(max_patches, _PATCH_DIM),
+            prompt_dtype="bfloat16",
+            latent_dtype="float32",
+        )
+        if self.weight_quant not in ("q4_0", "q4_g128"):
+            return replace(costs, state_row_bytes=state_row_bytes)
+
+        max_pixels = max(res.width * res.height for res in parsed)
+        vae_elem_bytes = 2 if self.vae_dtype == "bfloat16" else 4
+        # Feathered tiled VAE decoder (32-latent = 256px tiles) caps peak feature maps.
+        tile_pixels = min(max_pixels, 256 * 256)
+        vae_peak_bytes = tile_pixels * 128 * vae_elem_bytes * 4 + max_pixels * 16
+        denoise_peak_bytes = (max_patches + self.max_text_tokens) * 96 * 1024
+        rgb_outputs_bytes = sum(res.width * res.height * 3 for res in parsed)
+        graph_bytes = align_up(
+            max(vae_peak_bytes, denoise_peak_bytes) + rgb_outputs_bytes + _Z_IMAGE_TURBO_Q4_GRAPH_OVERHEAD_BYTES,
+            1 << 20,
+        )
+        return replace(costs, state_row_bytes=state_row_bytes, graph_bytes=graph_bytes)
 
 
 def prepare(

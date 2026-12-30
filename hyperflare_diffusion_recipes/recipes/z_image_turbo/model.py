@@ -435,19 +435,89 @@ class ZImageTurboDecoder(nn.Module):
         patch_size: int = PATCH_SIZE,
         vae_spatial_compression: int = VAE_SPATIAL_COMPRESSION,
         squeeze_batch: bool = True,
+        tile_latent_size: int | None = None,
+        tile_latent_overlap: int = 8,
     ) -> None:
         super().__init__()
         self.scaling_factor = float(vae.config.scaling_factor)
         self.shift_factor = float(getattr(vae.config, "shift_factor", 0.0) or 0.0)
         self.latent_channels = int(vae.config.latent_channels)
         self.patch_size = patch_size
+        self.vae_spatial_compression = vae_spatial_compression
         self.width = width
         self.height = height
         self.latent_height = None if height is None else height // vae_spatial_compression
         self.latent_width = None if width is None else width // vae_spatial_compression
         self.squeeze_batch = squeeze_batch
+        self.tile_latent_size = tile_latent_size
+        self.tile_latent_overlap = tile_latent_overlap
         self.post_quant_conv = vae.post_quant_conv
         self.decoder = vae.decoder
+
+    @staticmethod
+    def _tile_starts(length: int, tile: int, overlap: int) -> list[int]:
+        if length <= tile:
+            return [0]
+        stride = max(1, tile - overlap)
+        starts: list[int] = []
+        pos = 0
+        while pos + tile < length:
+            starts.append(pos)
+            pos += stride
+        last = length - tile
+        if not starts or starts[-1] != last:
+            starts.append(last)
+        return starts
+
+    def _decode_tiled(self, scaled: torch.Tensor) -> torch.Tensor:
+        batch_size, _, h_lat, w_lat = scaled.shape
+        tile_lat = int(self.tile_latent_size)
+        overlap_lat = min(int(self.tile_latent_overlap), tile_lat // 2)
+        tile_h = min(tile_lat, h_lat)
+        tile_w = min(tile_lat, w_lat)
+        y_starts = self._tile_starts(h_lat, tile_h, overlap_lat)
+        x_starts = self._tile_starts(w_lat, tile_w, overlap_lat)
+        scale = self.vae_spatial_compression
+        out_h = h_lat * scale
+        out_w = w_lat * scale
+        tile_h_px = tile_h * scale
+        tile_w_px = tile_w * scale
+        blend_px = overlap_lat * scale
+        device = scaled.device
+
+        rgb_acc = torch.zeros((batch_size, 3, out_h, out_w), dtype=torch.float32, device=device)
+        weight_acc = torch.zeros((1, 1, out_h, out_w), dtype=torch.float32, device=device)
+        ramp = (
+            torch.arange(1, blend_px + 1, device=device, dtype=torch.float32) / float(blend_px + 1)
+            if blend_px > 0
+            else None
+        )
+
+        for yi, y0 in enumerate(y_starts):
+            y1 = y0 + tile_h
+            wy = torch.ones((tile_h_px,), dtype=torch.float32, device=device)
+            if ramp is not None:
+                if yi > 0:
+                    wy[:blend_px] = ramp
+                if yi + 1 < len(y_starts):
+                    wy[-blend_px:] = torch.minimum(wy[-blend_px:], ramp.flip(0))
+            for xi, x0 in enumerate(x_starts):
+                x1 = x0 + tile_w
+                wx = torch.ones((tile_w_px,), dtype=torch.float32, device=device)
+                if ramp is not None:
+                    if xi > 0:
+                        wx[:blend_px] = ramp
+                    if xi + 1 < len(x_starts):
+                        wx[-blend_px:] = torch.minimum(wx[-blend_px:], ramp.flip(0))
+                tile_in = scaled[:, :, y0:y1, x0:x1].contiguous()
+                tile_rgb = self.decoder(tile_in).to(torch.float32)
+                mask = (wy[:, None] * wx[None, :]).view(1, 1, tile_h_px, tile_w_px)
+                py0, py1 = y0 * scale, y1 * scale
+                px0, px1 = x0 * scale, x1 * scale
+                rgb_acc[:, :, py0:py1, px0:px1].add_(tile_rgb * mask)
+                weight_acc[:, :, py0:py1, px0:px1].add_(mask)
+
+        return (rgb_acc / weight_acc.clamp_min(1e-6)).to(scaled.dtype)
 
     @classmethod
     def from_pretrained(
@@ -491,7 +561,12 @@ class ZImageTurboDecoder(nn.Module):
         scaled = (latents.to(decode_dtype) / self.scaling_factor) + self.shift_factor
         if self.post_quant_conv is not None:
             scaled = self.post_quant_conv(scaled)
-        rgb = self.decoder(scaled)
+        if self.tile_latent_size is not None and (
+            scaled.shape[2] > self.tile_latent_size or scaled.shape[3] > self.tile_latent_size
+        ):
+            rgb = self._decode_tiled(scaled)
+        else:
+            rgb = self.decoder(scaled)
         hwc = unit_range_rgb_to_uint8_hwc(rgb, round_nearest=True)
         if self.squeeze_batch and hwc.shape[0] == 1:
             return hwc.squeeze(0).contiguous()
