@@ -12,6 +12,7 @@ Flare's native two-frame execution ABI (`PreparedExecution` / `PreparedModel`),
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 import hashlib
 import inspect
@@ -684,6 +685,44 @@ def _seed_buffers_for_capture(
     buffers.query_lengths.fill_(min(8, token_capacity))
 
 
+def order_diffusion_capture_forwards(
+    forwards: Mapping[str, nn.Module],
+    signatures: Mapping[str, GraphSignature],
+    decode_resolutions: Mapping[str, DiffusionResolutionSpec],
+) -> list[tuple[str, nn.Module]]:
+    """Order diffusion graphs largest-to-smallest (`denoise -> decode -> encode`) for capture.
+
+    Capturing peak-scratch graphs first lets the shared CUDA graph memory pool
+    reserve its high-water segments once and reuse them across smaller variants.
+    """
+
+    def _sort_key(item: tuple[str, nn.Module]) -> tuple[int, int, int, str]:
+        graph_name, _ = item
+        graph_sig = signatures[graph_name]
+        if graph_sig.kind == "diffusion_denoise":
+            return (0, -graph_sig.token_capacity, 0, graph_name)
+        if graph_sig.kind == "diffusion_decode":
+            res = decode_resolutions[graph_name]
+            return (1, -(res.width * res.height), -graph_sig.token_capacity, graph_name)
+        return (2, -graph_sig.token_capacity, 0, graph_name)
+
+    return sorted(forwards.items(), key=_sort_key)
+
+
+def capture_warmup_pool_context(
+    core_storage: Any,
+    device: torch.device,
+) -> AbstractContextManager[None]:
+    """Route capture warmup temporaries into `core_storage.graph_pool` during export.
+
+    Keeping warmup allocations inside `graph_pool` avoids duplicating transient
+    scratch segments inside `core_storage.pool` before CUDA graph capture.
+    """
+    if core_storage is None:
+        return nullcontext()
+    return torch.cuda.use_mem_pool(core_storage.graph_pool, device=device)
+
+
 def prepare_diffusion_model(
     *,
     model_id: str,
@@ -849,8 +888,10 @@ def prepare_diffusion_model(
     graph_pool = torch.cuda.graph_pool_handle() if core_storage is None else core_storage.graph_pool.id
     graphs: dict[str, torch.cuda.CUDAGraph] = {}
 
+    ordered_forwards = order_diffusion_capture_forwards(forwards, signatures, decode_resolutions)
+
     with torch.no_grad(), torch.cuda.device(torch_device):
-        for name, forward_mod in forwards.items():
+        for name, forward_mod in ordered_forwards:
             sig = signatures[name]
             if sig.kind == "diffusion_decode":
                 sample_res = decode_resolutions[name]
@@ -865,8 +906,9 @@ def prepare_diffusion_model(
             _seed_buffers_for_capture(
                 buffers, resolution=sample_res, token_capacity=sample_tok, steps=default_steps
             )
-            # Warm up on capture stream so cuBLAS/allocator caches settle before capture.
-            with torch.cuda.stream(stream):
+            # Warm up inside graph_pool when exporting so cuBLAS/allocator caches settle
+            # without duplicating transient segments inside core_storage.pool.
+            with capture_warmup_pool_context(core_storage, torch_device), torch.cuda.stream(stream):
                 forward_mod()
                 forward_mod()
             stream.synchronize()

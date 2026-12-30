@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 import inspect
+import json
+from pathlib import Path
 import subprocess
 import sys
 
@@ -26,6 +28,7 @@ from diffusers.modular_pipelines.minimax_h3_image.modular_pipeline import (
 from diffusers.pipelines.z_image.pipeline_z_image import get_default_z_image_sigmas
 import numpy as np
 import pytest
+from safetensors.torch import save_file
 import torch
 from transformers import Qwen3Config, Qwen3Model, Qwen3VLConfig, Qwen3VLForConditionalGeneration
 
@@ -136,6 +139,36 @@ def test_recipe_catalog_resolution_and_parameters():
     )
     with pytest.raises(UsageError, match="divisible by 32"):
         bad_res.validate(ParameterContext(recipe=minimax.recipe, checkpoint=minimax.checkpoint))
+
+
+def test_z_image_turbo_resolves_local_diffusers_snapshot(tmp_path: Path):
+    snapshot = tmp_path / "z-image-turbo-local"
+    snapshot.mkdir()
+    (snapshot / "model_index.json").write_text(
+        json.dumps(
+            {
+                "_class_name": "ZImagePipeline",
+                "transformer": ["diffusers", "ZImageTransformer2DModel"],
+                "text_encoder": ["transformers", "Qwen3Model"],
+                "vae": ["diffusers", "AutoencoderKL"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    for subdir, filename in (
+        ("transformer", "diffusion_pytorch_model.safetensors"),
+        ("text_encoder", "model.safetensors"),
+        ("vae", "diffusion_pytorch_model.safetensors"),
+    ):
+        comp_dir = snapshot / subdir
+        comp_dir.mkdir()
+        save_file({"w": torch.zeros((2, 2), dtype=torch.bfloat16)}, str(comp_dir / filename))
+
+    resolved = resolve(str(snapshot))
+    assert resolved.recipe.name == "z_image_turbo"
+    assert resolved.directory == snapshot
+    assert resolved.checkpoint.architecture == "ZImagePipeline"
+    assert resolve("z-image-turbo").checkpoint.architecture == "ZImagePipeline"
 
 
 @pytest.mark.parametrize(

@@ -5,7 +5,9 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 import json
+from types import SimpleNamespace
 
 from diffusers import AutoencoderKL
 from diffusers.models.autoencoders.autoencoder_kl_minimax_h3_image import AutoencoderKLMiniMaxH3Image
@@ -14,7 +16,7 @@ from diffusers.models.transformers.transformer_z_image import ZImageTransformer2
 from google.protobuf import json_format
 from ignition.planning import Gpu, fit, plan
 from ignition.preparation import runtime_core_pb2 as pb
-from ignition.preparation.execution import OutputReadback
+from ignition.preparation.execution import GraphSignature, OutputReadback
 from ignition.preparation.frontend import PromptEncoder
 import pytest
 import torch
@@ -24,6 +26,9 @@ from hyperflare_diffusion_recipes.components.preparation import (
     COMPLETION_RECORD_FIELDS,
     STATUS_FINISHED,
     STATUS_RUNNING,
+    DiffusionResolutionSpec,
+    capture_warmup_pool_context,
+    order_diffusion_capture_forwards,
 )
 from hyperflare_diffusion_recipes.parameters import DiffusionResolutionsParameters
 from hyperflare_diffusion_recipes.recipes import resolve
@@ -201,6 +206,69 @@ def test_diffusion_recipes_plan_with_zero_kv_and_no_sampling_defaults():
     mm_fitted = fit(minimax.recipe, minimax.checkpoint, gpus)
     assert mm_fitted.fits
     assert (mm_fitted.pages, mm_fitted.snapshots) == (0, 0)
+
+
+def test_diffusion_capture_order_and_warmup_pool_context():
+    specs = {
+        "decode_b1_512x512": DiffusionResolutionSpec(width=512, height=512, patch_tokens=1024),
+        "decode_b1_1024x576": DiffusionResolutionSpec(width=1024, height=576, patch_tokens=2304),
+        "decode_b1_1024x1024": DiffusionResolutionSpec(width=1024, height=1024, patch_tokens=4096),
+    }
+    signatures = {
+        "encode_b1_t64": GraphSignature(kind="diffusion_encode", batch_capacity=1, token_capacity=64, inputs=()),
+        "decode_b1_512x512": GraphSignature(
+            kind="diffusion_decode",
+            batch_capacity=1,
+            token_capacity=1024,
+            inputs=(),
+            output_bindings=(OutputReadback(buffer_name=specs["decode_b1_512x512"].output_buffer_name, rank_zero_only=True),),
+        ),
+        "denoise_b1_p1024": GraphSignature(kind="diffusion_denoise", batch_capacity=1, token_capacity=1024, inputs=()),
+        "encode_b1_t512": GraphSignature(kind="diffusion_encode", batch_capacity=1, token_capacity=512, inputs=()),
+        "decode_b1_1024x576": GraphSignature(
+            kind="diffusion_decode",
+            batch_capacity=1,
+            token_capacity=2304,
+            inputs=(),
+            output_bindings=(OutputReadback(buffer_name=specs["decode_b1_1024x576"].output_buffer_name, rank_zero_only=True),),
+        ),
+        "denoise_b1_p4096": GraphSignature(kind="diffusion_denoise", batch_capacity=1, token_capacity=4096, inputs=()),
+        "decode_b1_1024x1024": GraphSignature(
+            kind="diffusion_decode",
+            batch_capacity=1,
+            token_capacity=4096,
+            inputs=(),
+            output_bindings=(OutputReadback(buffer_name=specs["decode_b1_1024x1024"].output_buffer_name, rank_zero_only=True),),
+        ),
+        "denoise_b1_p2304": GraphSignature(kind="diffusion_denoise", batch_capacity=1, token_capacity=2304, inputs=()),
+    }
+    forwards = {name: torch.nn.Identity() for name in signatures}
+    ordered_names = [
+        name for name, _ in order_diffusion_capture_forwards(forwards, signatures, specs)
+    ]
+    assert ordered_names == [
+        "denoise_b1_p4096",
+        "denoise_b1_p2304",
+        "denoise_b1_p1024",
+        "decode_b1_1024x1024",
+        "decode_b1_1024x576",
+        "decode_b1_512x512",
+        "encode_b1_t512",
+        "encode_b1_t64",
+    ]
+
+    dev = torch.device("cuda", 0)
+    no_storage_ctx = capture_warmup_pool_context(None, dev)
+    assert isinstance(no_storage_ctx, nullcontext)
+    with no_storage_ctx:
+        pass
+
+    storage = SimpleNamespace(pool=object(), graph_pool=object())
+    export_ctx = capture_warmup_pool_context(storage, dev)
+    assert isinstance(export_ctx, torch.cuda.use_mem_pool)
+    assert export_ctx._pool is storage.graph_pool
+    assert export_ctx._pool is not storage.pool
+    assert export_ctx._args == (storage.graph_pool, dev)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device required for graph capture pipeline test")
