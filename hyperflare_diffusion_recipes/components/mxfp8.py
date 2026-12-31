@@ -174,6 +174,11 @@ class MXFP8Linear(nn.Module):
         else:
             self.register_parameter("bias", None)
 
+    @property
+    def weight(self) -> None:
+        """Expose `weight = None` for upstream modules checking `isinstance(layer.weight, Tensor)`."""
+        return None
+
     @classmethod
     def from_bf16_tensor(
         cls,

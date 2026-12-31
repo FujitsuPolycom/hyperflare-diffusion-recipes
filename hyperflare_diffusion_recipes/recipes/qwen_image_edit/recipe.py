@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Qwen-Image-Edit-2509 single-GPU image editing recipe declaration.
+"""Qwen-Image-Edit-2509 single-GPU multi-image editing recipe declaration.
 
 Imports no GPU, PyTorch, or Diffusers modules so CLI help, resolution, and
 memory planning run offline without a CUDA runtime.
@@ -33,6 +33,9 @@ DEFAULT_TRUE_CFG_SCALE = 4.0
 MIN_TRUE_CFG_SCALE = 1.0
 MAX_TRUE_CFG_SCALE = 10.0
 
+DEFAULT_QUANTIZATION = "bf16"
+QUANTIZATION_CHOICES: tuple[str, ...] = ("bf16", "mxfp8", "nvfp4")
+
 CANVAS_MULTIPLE = 32
 VAE_SPATIAL_COMPRESSION = 8
 PATCH_SIZE = 2
@@ -42,23 +45,24 @@ PACKED_LATENT_DIM = LATENT_CHANNELS * PATCH_SIZE * PATCH_SIZE  # 64.
 TEXT_EMBED_DIM = 3584
 
 # Input token budget received from Helios (`ImageSettings::Qwen` at max_pixels = 1024*1024
-# emits at most 1,024 `<|image_pad|>` tokens plus system/prompt overhead).
-INPUT_TEXT_BUCKETS: tuple[int, ...] = (128, 512, 1536)
-MAX_INPUT_TOKENS = 1536
+# emits at most 1,024 `<|image_pad|>` tokens per input image across up to 3 reference images,
+# plus system, picture-header, and user prompt tokens).
+INPUT_TEXT_BUCKETS: tuple[int, ...] = (128, 512, 1536, 4096)
+MAX_INPUT_TOKENS = 4096
 
-# Compacted Qwen2.5-VL encoder sequence capacity after replacing full-res `<|image_pad|>` spans
-# with exact 384x384-area ViT spans (<= 198 tokens), and stored conditioning length after
-# dropping the 64-token system prefix.
-ENCODER_SEQ_LEN = 640
+# Compacted Qwen2.5-VL encoder sequence capacity after replacing up to 3 full-resolution
+# `<|image_pad|>` spans with 384x384-area ViT spans (<= 198 tokens each), and stored
+# conditioning length after dropping the 64-token system prefix.
+ENCODER_SEQ_LEN = 1280
 PROMPT_DROP_IDX = 64
-STORED_PROMPT_TOKENS = ENCODER_SEQ_LEN - PROMPT_DROP_IDX  # 576.
+STORED_PROMPT_TOKENS = ENCODER_SEQ_LEN - PROMPT_DROP_IDX  # 1216.
 
 # Vision graph geometry for Helios's native `qwen` image processor (`16x16` patches,
 # `2x2` spatial merge, symmetric `[-1, 1]` normalization matching Wan/QwenImage VAE range).
 VISION_PATCH_CAPACITIES: tuple[int, ...] = (1024, 2560, 4096)
-VISION_FEATURES_PER_REQUEST = 1024
+VISION_FEATURES_PER_REQUEST = 3072
 VISION_PATCHES_PER_FEATURE = 4
-VISION_MAX_IMAGES = 1
+VISION_MAX_IMAGES = 3
 VISION_MIN_PIXELS = 65536
 VISION_MAX_PIXELS = 1024 * 1024
 VISION_PIXEL_WIDTH = 1536  # 3 * 2 * 16 * 16.
@@ -94,8 +98,8 @@ QWEN_IMAGE_EDIT_SYSTEM_PROMPT = (
 )
 
 # Inline Jinja chat template matching QwenImageEditPlusPipeline.prompt_template_encode with
-# "Picture 1: <|vision_start|><|image_pad|><|vision_end|>" for image edit requests and plain
-# text user turns for image generation requests.
+# "Picture {m}: <|vision_start|><|image_pad|><|vision_end|>" headers for 1..3 reference images
+# on image edit requests and plain text user turns for image generation requests.
 QWEN_IMAGE_EDIT_CHAT_TEMPLATE = (
     '{{- "<|im_start|>system\\n'
     + QWEN_IMAGE_EDIT_SYSTEM_PROMPT
@@ -123,9 +127,16 @@ QWEN_IMAGE_EDIT_CHAT_TEMPLATE = (
 )
 
 # Checkpoint sizes in Qwen/Qwen-Image-Edit-2509 (53.76 GiB stored BF16 safetensors;
-# ~52.7 GiB resident after dropping unused text_encoder.lm_head).
+# ~52.9 GiB BF16 resident after dropping unused text_encoder.lm_head, ~28.7 GiB with
+# online MXFP8 block linears, ~16.9 GiB with online NVFP4 block linears).
 _QWEN_IMAGE_EDIT_STORED_BYTES = 57_725_000_000
 _QWEN_IMAGE_EDIT_DEVICE_BYTES = 56_800_000_000
+_QWEN_IMAGE_EDIT_ONLINE_QUANTIZED_DEVICE_BYTES = MappingProxyType(
+    {
+        "mxfp8": 30_800_000_000,
+        "nvfp4": 18_100_000_000,
+    }
+)
 
 _DEFAULT_STATE_ROW_BYTES = estimate_diffusion_state_row_bytes(
     prompt_shape=(STORED_PROMPT_TOKENS, TEXT_EMBED_DIM),
@@ -135,9 +146,9 @@ _DEFAULT_STATE_ROW_BYTES = estimate_diffusion_state_row_bytes(
     extra_regions=(
         ("uncond_prompt_embeds", (STORED_PROMPT_TOKENS, TEXT_EMBED_DIM), "bfloat16"),
         ("uncond_text_length", (1,), "int32"),
-        ("ref_latents", (MAX_REF_LATENT_TOKENS, PACKED_LATENT_DIM), "bfloat16"),
-        ("ref_grid", (2,), "int32"),
-        ("has_ref_image", (1,), "int32"),
+        ("ref_latents", (VISION_MAX_IMAGES, MAX_REF_LATENT_TOKENS, PACKED_LATENT_DIM), "bfloat16"),
+        ("ref_grids", (VISION_MAX_IMAGES, 2), "int32"),
+        ("ref_count", (1,), "int32"),
     ),
 )
 
@@ -167,6 +178,19 @@ class QwenImageEditParameters(RecipeParameters):
         help="default number of FlowMatch Euler denoising steps (default: 28; runtime range 1..64)",
         status_label=lambda v: f"steps {v}",
     )
+    quantization: str = param(
+        DEFAULT_QUANTIZATION,
+        flag="--quantization",
+        group="diffusion options",
+        metavar="MODE",
+        choices=QUANTIZATION_CHOICES,
+        manifest_key="quantization",
+        dict_key="quantization",
+        scope=ParameterScope.COMBINE,
+        repro_always=True,
+        help="text-encoder and DiT transformer block linear weight format: bf16 (default), mxfp8, or nvfp4",
+        status_label=lambda v: f"quantization {v}",
+    )
     vision: VisionParameters = VisionParameters()
     prompt_encoder: str = param(
         PROMPT_ENCODER_JINJA,
@@ -180,10 +204,40 @@ class QwenImageEditParameters(RecipeParameters):
         super().validate(context)
         if self.vision.language_model_only:
             raise UsageError("qwen-image-edit requires image input support (omit --language-model-only)")
+        if self.quantization not in QUANTIZATION_CHOICES:
+            raise UsageError(
+                f"qwen-image-edit quantization must be one of {QUANTIZATION_CHOICES}, got {self.quantization!r}"
+            )
         if self.prompt_encoder != PROMPT_ENCODER_JINJA:
             raise UsageError(
                 f"qwen-image-edit requires prompt_encoder={PROMPT_ENCODER_JINJA!r}, got {self.prompt_encoder!r}"
             )
+
+    def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
+        weights_bytes = super().adjust_weights_bytes(weights_bytes, context)
+        if (
+            self.quantization == "bf16"
+            or context.recipe is None
+            or context.checkpoint is None
+            or context.world_size is None
+        ):
+            return weights_bytes
+        quantized_map = getattr(context.checkpoint, "online_quantized_device_bytes", None)
+        if not quantized_map:
+            return weights_bytes
+        quantized_device = quantized_map.get(self.quantization)
+        if quantized_device is None:
+            return weights_bytes
+        base = context.recipe.base_weights_bytes(
+            context.checkpoint, context.world_size, self.speculation
+        )
+        reduced = context.recipe.base_weights_bytes(
+            context.checkpoint,
+            context.world_size,
+            self.speculation,
+            device_bytes=quantized_device,
+        )
+        return weights_bytes - base + reduced
 
 
 def prepare(
@@ -235,6 +289,7 @@ RECIPE = Recipe(
             architecture="QwenImageTransformer2DModel",
             stored_bytes=_QWEN_IMAGE_EDIT_STORED_BYTES,
             device_bytes=_QWEN_IMAGE_EDIT_DEVICE_BYTES,
+            online_quantized_device_bytes=_QWEN_IMAGE_EDIT_ONLINE_QUANTIZED_DEVICE_BYTES,
             served_model_name="Qwen-Image-Edit-2509",
         ),
     ),
@@ -253,7 +308,7 @@ RECIPE = Recipe(
                 page_bytes=0,
                 graph_bytes=5 << 30,
                 vision_bytes=32 << 20,
-                vision_slot_bytes=4 << 20,
+                vision_slot_bytes=6 << 20,
             ),
         }
     ),
