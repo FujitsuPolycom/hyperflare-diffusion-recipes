@@ -15,6 +15,7 @@ components for [Hyperflare](https://github.com/NVIDIA/hyperflare-inference)
 | `qwen-image-2.1-turbo` | `Qwen/Qwen-Image-2.1-Turbo` | Text → image | 1 | 8 (1–64) |
 | `qwen-image-2.1` | `Qwen/Qwen-Image-2.1` | Text → image | 1 | 8 (1–64) |
 | `qwen-image-edit-2509` | `Qwen/Qwen-Image-Edit-2509` | Text + image → image (1–3 input images per edit, BF16/MXFP8/NVFP4, CFG) | 1 | 28 (1–64) |
+| `wan2.2-ti2v-5b` | `Wan-AI/Wan2.2-TI2V-5B-Diffusers` | Text (+ optional image) → video (`/v1/videos`, BF16/MXFP8, 24 fps NV12 → NVENC MP4) | 1 | 30 (1–50) |
 | `z-image-turbo` | `Tongyi-MAI/Z-Image-Turbo` | Text → image | 1 | 8 (1–50) |
 | `minimax-h3-image` | `MiniMaxAI/MiniMax-H3-Image` | Text → image (declaration + single-rank modules; multi-rank TP capture not implemented) | 2 / 4 / 8 | 6 (fixed) |
 
@@ -23,7 +24,7 @@ components for [Hyperflare](https://github.com/NVIDIA/hyperflare-inference)
 - `hyperflare_diffusion_recipes/recipes/` — model recipes registered with
   `ignition.cli.main`.
 - `hyperflare_diffusion_recipes/components/` — reusable CUDA-graph-safe
-  preparation components (`flow_matching`, `philox`, `preparation`,
+  preparation components (`flow_matching`, `nv12`, `philox`, `preparation`,
   `state_layout`, `mxfp8`, `nvfp4`, `omni_text`, `cosmos3_vision`).
 - `hyperflare_diffusion_recipes/parameters.py`,
   `hyperflare_diffusion_recipes/cli.py` — offline-importable resolution and

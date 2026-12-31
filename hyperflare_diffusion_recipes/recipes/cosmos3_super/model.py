@@ -19,8 +19,6 @@ Reuses `Cosmos3VelocityPredictor`, `Cosmos3TextDecoder`, `Cosmos3TextPrefixEncod
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-
 from diffusers.models.transformers.transformer_cosmos3 import Cosmos3OmniTransformer
 import numpy as np
 import torch
@@ -40,26 +38,12 @@ from hyperflare_diffusion_recipes.recipes.cosmos3_t2i.model import (
     unpatchify_cosmos3_latents,
 )
 
+from hyperflare_diffusion_recipes.components.flow_matching import UniPCBH2Tables
+
 DEFAULT_UNIPC_SIGMA_MIN = 0.147
 DEFAULT_UNIPC_SIGMA_MAX = 200.0
 DEFAULT_UNIPC_RHO = 7.0
 DEFAULT_NUM_TRAIN_TIMESTEPS = 1000
-
-
-@dataclass(frozen=True)
-class UniPCBH2Tables:
-    """Precomputed FP32 lookup tables indexed by `[total_steps, step_index]`."""
-
-    model_timesteps: torch.Tensor
-    sigmas: torch.Tensor
-    use_corrector: torch.Tensor
-    corr_x: torch.Tensor
-    corr_m2: torch.Tensor
-    corr_m1: torch.Tensor
-    corr_m0: torch.Tensor
-    pred_x: torch.Tensor
-    pred_m1: torch.Tensor
-    pred_m0: torch.Tensor
 
 
 def build_unipc_bh2_tables(

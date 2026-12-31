@@ -10,6 +10,7 @@ captured denoising and decoding graphs perform zero host-device synchronization.
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import dataclass
 
 import torch
 import torch.nn as nn
@@ -243,3 +244,19 @@ def unit_range_rgb_to_uint8_hwc(
         raise ValueError(f"expected image shape (3, H, W) or (B, 3, H, W), got {tuple(image.shape)}")
     unit = (image.to(torch.float32) * 0.5 + 0.5).clamp(0.0, 1.0)
     return _format_hwc_uint8(unit, truncate=not round_nearest)
+
+
+@dataclass(frozen=True)
+class UniPCBH2Tables:
+    """Precomputed FP32 UniPC-BH2 lookup tables indexed by `[total_steps, step_index]`."""
+
+    model_timesteps: torch.Tensor
+    sigmas: torch.Tensor
+    use_corrector: torch.Tensor
+    corr_x: torch.Tensor
+    corr_m2: torch.Tensor
+    corr_m1: torch.Tensor
+    corr_m0: torch.Tensor
+    pred_x: torch.Tensor
+    pred_m1: torch.Tensor
+    pred_m0: torch.Tensor
