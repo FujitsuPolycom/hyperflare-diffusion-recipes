@@ -42,6 +42,7 @@ from hyperflare_diffusion_recipes.components.flow_matching import (
 from hyperflare_diffusion_recipes.components.preparation import prepare_diffusion_model
 from hyperflare_diffusion_recipes.parameters import PROMPT_ENCODER_JINJA, PROMPT_ENCODER_RAW_TEXT
 from hyperflare_diffusion_recipes.recipes import aliases, resolve
+from hyperflare_diffusion_recipes.recipes.ltx25.recipe import FIXED_DISTILLED_STEPS, LTX25Parameters
 from hyperflare_diffusion_recipes.recipes.minimax_h3_image.bootstrap import declare_minimax_h3_image_weights
 from hyperflare_diffusion_recipes.recipes.minimax_h3_image.model import (
     MiniMaxH3ImageDecoder,
@@ -70,18 +71,20 @@ def test_recipe_modules_import_without_gpu_or_diffusers():
         "from hyperflare_diffusion_recipes.recipes import aliases, recipes, resolve\n"
         "assert 'cosmos3-super' in aliases()\n"
         "assert 'cosmos3-super-t2i-4step' in aliases()\n"
+        "assert 'ltx-2.5' in aliases()\n"
         "assert 'minimax-h3-image' in aliases()\n"
         "assert 'qwen-image-2.1-turbo' in aliases()\n"
         "assert 'qwen-image-edit-2509' in aliases()\n"
         "assert 'z-image-turbo' in aliases()\n"
-        "assert len(recipes()) == 6\n"
+        "assert len(recipes()) == 7\n"
         "assert resolve('cosmos3-super').checkpoint.repository == 'nvidia/Cosmos3-Super'\n"
         "assert resolve('cosmos3-super-t2i-4step').checkpoint.repository == 'nvidia/Cosmos3-Super-Text2Image-4Step'\n"
+        "assert resolve('ltx-2.5').checkpoint.repository == 'Lightricks/LTX-2.5-Diffusers'\n"
         "assert resolve('minimax-h3-image').checkpoint.repository == 'MiniMaxAI/MiniMax-H3-Image'\n"
         "assert resolve('qwen-image-2.1-turbo').checkpoint.repository == 'Qwen/Qwen-Image-2.1-Turbo'\n"
         "assert resolve('qwen-image-edit-2509').checkpoint.repository == 'Qwen/Qwen-Image-Edit-2509'\n"
         "assert resolve('z-image-turbo').checkpoint.repository == 'Tongyi-MAI/Z-Image-Turbo'\n"
-        "forbidden = {'torch', 'diffusers', 'transformers', 'triton'}\n"
+        "forbidden = {'torch', 'diffusers', 'transformers', 'triton', 'b12x'}\n"
         "loaded = forbidden.intersection(sys.modules)\n"
         "assert not loaded, f'unexpected heavy imports in recipe.py: {sorted(loaded)}'\n"
     )
@@ -93,12 +96,28 @@ def test_recipe_catalog_resolution_and_parameters():
     assert aliases() == (
         "cosmos3-super",
         "cosmos3-super-t2i-4step",
+        "ltx-2.5",
         "minimax-h3-image",
         "qwen-image-2.1-turbo",
         "qwen-image-2.1",
         "qwen-image-edit-2509",
         "z-image-turbo",
     )
+
+    ltx25 = resolve("ltx-2.5")
+    assert ltx25.recipe.name == "ltx25"
+    assert ltx25.recipe.sampling_defaults is None
+    assert ltx25.recipe.page_tokens == 0
+    assert ltx25.checkpoint.repository == "Lightricks/LTX-2.5-Diffusers"
+    assert isinstance(ltx25.recipe.parameters, LTX25Parameters)
+    assert ltx25.recipe.parameters.steps == FIXED_DISTILLED_STEPS
+    assert ltx25.recipe.parameters.prompt_encoder == PROMPT_ENCODER_JINJA
+    assert [v.label for v in ltx25.recipe.parameters.video_variants.parsed()] == [
+        "832x480x49",
+        "480x832x49",
+        "1280x704x49",
+        "704x1280x49",
+    ]
 
     minimax = resolve("minimax-h3-image")
     assert minimax.recipe.name == "minimax_h3_image"
@@ -143,7 +162,18 @@ def test_recipe_catalog_resolution_and_parameters():
     [
         (
             ["export", "--help"],
-            ("cosmos3-super-t2i-4step", "minimax-h3-image", "qwen-image-2.1-turbo", "qwen-image-edit-2509", "z-image-turbo"),
+            (
+                "cosmos3-super-t2i-4step",
+                "ltx-2.5",
+                "minimax-h3-image",
+                "qwen-image-2.1-turbo",
+                "qwen-image-edit-2509",
+                "z-image-turbo",
+            ),
+        ),
+        (
+            ["export", "ltx-2.5", "--help"],
+            ("Lightricks/LTX-2.5-Diffusers", "--video-variants", "--quantization", "--vae-tiling"),
         ),
         (
             ["export", "minimax-h3-image", "--help"],

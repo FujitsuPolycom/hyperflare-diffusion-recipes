@@ -206,3 +206,146 @@ class DiffusionResolutionsParameters(ParameterGroup):
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
         self.parsed()
+
+
+@dataclass(frozen=True)
+class VideoVariant:
+    """One prepared video output variant expressed as `(width, height, frames)`."""
+
+    width: int
+    height: int
+    frames: int
+
+    def __post_init__(self) -> None:
+        if (
+            type(self.width) is not int
+            or self.width <= 0
+            or type(self.height) is not int
+            or self.height <= 0
+            or type(self.frames) is not int
+            or self.frames <= 0
+        ):
+            raise ValueError(
+                f"video variant dimensions must be positive integers, got {self.width}x{self.height}x{self.frames}"
+            )
+
+    @property
+    def label(self) -> str:
+        return f"{self.width}x{self.height}x{self.frames}"
+
+    @property
+    def size_label(self) -> str:
+        return f"{self.width}x{self.height}"
+
+
+def parse_video_variant(spec: str) -> VideoVariant:
+    """Parse one `WIDTHxHEIGHTxFRAMES` video variant token."""
+    if not isinstance(spec, str):
+        raise UsageError(f"video variant must be a WIDTHxHEIGHTxFRAMES string, got {spec!r}")
+    token = spec.strip().lower()
+    parts = token.split("x")
+    if len(parts) != 3 or any(not part.isdigit() for part in parts):
+        raise UsageError(
+            f"invalid video variant {spec!r}; expected WIDTHxHEIGHTxFRAMES such as 832x480x49"
+        )
+    width, height, frames = (int(part) for part in parts)
+    if width <= 0 or height <= 0 or frames <= 0:
+        raise UsageError(f"video variant dimensions must be positive: {spec!r}")
+    return VideoVariant(width=width, height=height, frames=frames)
+
+
+def parse_video_variants(
+    spec: str,
+    *,
+    spatial_multiple: int = 32,
+    min_side: int = 64,
+    max_side: int = 4096,
+    temporal_stride: int = 4,
+    min_frames: int = 5,
+    max_frames: int = 241,
+) -> tuple[VideoVariant, ...]:
+    """Parse and validate a comma-separated list of unique `WIDTHxHEIGHTxFRAMES` variants."""
+    if not isinstance(spec, str) or not spec.strip():
+        raise UsageError(
+            "video variants must be a non-empty comma-separated list of WIDTHxHEIGHTxFRAMES entries"
+        )
+    seen: set[VideoVariant] = set()
+    parsed: list[VideoVariant] = []
+    for raw in spec.split(","):
+        item = raw.strip()
+        if not item:
+            raise UsageError(f"empty entry in video variant list {spec!r}")
+        variant = parse_video_variant(item)
+        if (
+            variant.width < min_side
+            or variant.height < min_side
+            or variant.width > max_side
+            or variant.height > max_side
+        ):
+            raise UsageError(
+                f"video variant {variant.label} spatial dimensions are outside [{min_side}, {max_side}]"
+            )
+        if variant.width % spatial_multiple or variant.height % spatial_multiple:
+            raise UsageError(
+                f"video variant {variant.label} width and height must be divisible by {spatial_multiple}"
+            )
+        if variant.frames < min_frames or variant.frames > max_frames:
+            raise UsageError(
+                f"video variant {variant.label} frames must lie in [{min_frames}, {max_frames}]"
+            )
+        if temporal_stride > 1 and (variant.frames - 1) % temporal_stride != 0:
+            raise UsageError(
+                f"video variant {variant.label} frame count must satisfy 4k + 1 (stride {temporal_stride})"
+            )
+        if variant not in seen:
+            seen.add(variant)
+            parsed.append(variant)
+    return tuple(parsed)
+
+
+def format_video_variants(variants: tuple[VideoVariant, ...]) -> str:
+    """Format a tuple of video variants into a canonical comma-separated string."""
+    return ",".join(v.label for v in variants)
+
+
+@dataclass(frozen=True)
+class DiffusionVideoVariantsParameters(ParameterGroup):
+    """Prepared `WIDTHxHEIGHTxFRAMES` output catalog for captured video diffusion graphs."""
+
+    default_group: ClassVar[str | None] = "diffusion options"
+
+    catalog: str = param(
+        "832x480x49",
+        flag="--video-variants",
+        metavar="WxHxT[,WxHxT...]",
+        manifest_key="video_variants",
+        dict_key="video_variants",
+        scope=ParameterScope.COMBINE,
+        repro_always=True,
+        help="comma-separated output WIDTHxHEIGHTxFRAMES video variants to capture",
+        status_label=lambda v: f"video variants {v}",
+    )
+
+    spatial_multiple: int = 32
+    min_side: int = 64
+    max_side: int = 4096
+    temporal_stride: int = 4
+    min_frames: int = 5
+    max_frames: int = 241
+
+    def parsed(self) -> tuple[VideoVariant, ...]:
+        """Parse and validate the configured video variant list."""
+        return parse_video_variants(
+            self.catalog,
+            spatial_multiple=self.spatial_multiple,
+            min_side=self.min_side,
+            max_side=self.max_side,
+            temporal_stride=self.temporal_stride,
+            min_frames=self.min_frames,
+            max_frames=self.max_frames,
+        )
+
+    def validate(self, context: ParameterContext) -> None:
+        super().validate(context)
+        self.parsed()
+
