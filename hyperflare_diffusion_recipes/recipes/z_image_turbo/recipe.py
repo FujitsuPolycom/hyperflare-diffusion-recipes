@@ -150,7 +150,7 @@ RECIPE = Recipe(
             alias="z-image-turbo",
             repository="Tongyi-MAI/Z-Image-Turbo",
             revision="f332072aa78be7aecdf3ee76d5c247082da564a6",
-            architecture="ZImageTransformer2DModel",
+            architecture="ZImagePipeline",
             stored_bytes=_Z_IMAGE_TURBO_STORED_BYTES,
             device_bytes=_Z_IMAGE_TURBO_DEVICE_BYTES,
         ),
