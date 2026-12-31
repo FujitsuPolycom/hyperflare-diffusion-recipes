@@ -14,6 +14,7 @@ from ignition.registry import (
 
 
 def recipes() -> tuple[Recipe, ...]:
+    from .acestep_v15.recipe import RECIPE as acestep_v15
     from .cosmos3_super.recipe import RECIPE as cosmos3_super
     from .cosmos3_t2i.recipe import RECIPE as cosmos3_t2i
     from .ltx25.recipe import RECIPE as ltx25
@@ -24,6 +25,7 @@ def recipes() -> tuple[Recipe, ...]:
     from .z_image_turbo.recipe import RECIPE as z_image_turbo
 
     return (
+        acestep_v15,
         cosmos3_super,
         cosmos3_t2i,
         ltx25,
