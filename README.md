@@ -14,7 +14,7 @@ components for [Hyperflare](https://github.com/NVIDIA/hyperflare-inference)
 | `cosmos3-super-t2i-4step` | `nvidia/Cosmos3-Super-Text2Image-4Step` | Text → text + image (omni, MXFP8/BF16) | 1 | 4 (fixed) |
 | `qwen-image-2.1-turbo` | `Qwen/Qwen-Image-2.1-Turbo` | Text → image | 1 | 8 (1–64) |
 | `qwen-image-2.1` | `Qwen/Qwen-Image-2.1` | Text → image | 1 | 8 (1–64) |
-| `qwen-image-edit-2509` | `Qwen/Qwen-Image-Edit-2509` | Text + image → image (1 input image per edit) | 1 | 28 (1–64) |
+| `qwen-image-edit-2509` | `Qwen/Qwen-Image-Edit-2509` | Text + image → image (1–3 input images per edit, BF16/MXFP8/NVFP4, CFG) | 1 | 28 (1–64) |
 | `z-image-turbo` | `Tongyi-MAI/Z-Image-Turbo` | Text → image | 1 | 8 (1–50) |
 | `minimax-h3-image` | `MiniMaxAI/MiniMax-H3-Image` | Text → image (declaration + single-rank modules; multi-rank TP capture not implemented) | 2 / 4 / 8 | 6 (fixed) |
 
@@ -24,7 +24,7 @@ components for [Hyperflare](https://github.com/NVIDIA/hyperflare-inference)
   `ignition.cli.main`.
 - `hyperflare_diffusion_recipes/components/` — reusable CUDA-graph-safe
   preparation components (`flow_matching`, `philox`, `preparation`,
-  `state_layout`, `mxfp8`, `omni_text`, `cosmos3_vision`).
+  `state_layout`, `mxfp8`, `nvfp4`, `omni_text`, `cosmos3_vision`).
 - `hyperflare_diffusion_recipes/parameters.py`,
   `hyperflare_diffusion_recipes/cli.py` — offline-importable resolution and
   state-row helpers and the `ignition-diffusion` CLI entrypoint.

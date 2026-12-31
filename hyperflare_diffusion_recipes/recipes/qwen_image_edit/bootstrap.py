@@ -3,18 +3,24 @@
 
 """Preparation bootstrap for single-GPU Qwen-Image-Edit-2509 (`text+image -> image`) cores.
 
-Prepares one zero-KV pure-diffusion `PreparedModel` combining:
+Prepares one zero-KV pure-diffusion `PreparedModel` supporting 1 to 3 reference images
+on `POST /v1/images/edits`, text-to-image fallback on `POST /v1/images/generations`,
+and `--quantization bf16|mxfp8|nvfp4`:
+
 - Vision encoding graphs (`vision_p*`) accepting Helios `ImageSettings::Qwen` `[-1, 1]`
-  16x16 patches, reconstructing the RGB image on device, encoding both aspect-matched
-  ~1024px `AutoencoderKLQwenImage` reference latents and ~384px Qwen2.5-VL ViT features,
+  16x16 patches sequentially across up to 3 input images, reconstructing each RGB image
+  on device, encoding aspect-matched ~1024px `AutoencoderKLQwenImage` reference latents
+  and ~384px Qwen2.5-VL ViT features, validating `vision_feature_offset` progression,
   and publishing into `QwenEditVisionState`.
-- Prompt encoding graphs (`encode_b1_t*`) compacting `<|image_pad|>` spans to exact
-  384x384 ViT spans on device, computing Qwen2.5-VL 3-D mRoPE, deriving the unconditional
-  CFG prompt on device without negative-prompt host inputs, running the 28-layer
-  Qwen2.5-VL language backbone + final norm, dropping the 64-token system prefix, and
-  copying reference VAE latents into `state_pool`.
+- Prompt encoding graphs (`encode_b1_t*`) compacting up to 3 `<|image_pad|>` spans to
+  exact 384x384 ViT spans on device, computing Qwen2.5-VL 3-D mRoPE positions, deriving
+  the unconditional CFG prompt retaining all active `"Picture {m}: ..."` image headers
+  on device without negative-prompt host inputs, running the 28-layer Qwen2.5-VL
+  language backbone + final norm, dropping the 64-token system prefix, and scattering
+  up to 3 reference VAE latent sets into `state_pool`.
 - Iterative denoising graphs (`denoise_b1_p*`) running 60-layer
-  `QwenImageTransformer2DModel` with compact `varlen_attn_out` FlashAttention, dynamic
+  `QwenImageTransformer2DModel` with multi-image 3-D RoPE (`frame=0` output and
+  `frame=1..3` reference images), compact `varlen_attn_out` FlashAttention, dynamic
   exponential-shift FlowMatch Euler sigmas (`1..=64` steps, default `28`), and 2-pass
   True CFG with norm rescaling (`true_cfg_scale` `CORE_PARAMETER`, default `4.0`, range
   `1.0..=10.0`).
@@ -59,11 +65,23 @@ from ignition.preparation.runtime_core import (
     instantiate_graph,
     record_export_graph,
 )
+from safetensors import safe_open
 from tokenizers import Tokenizer
 import torch
 import torch.nn as nn
+from transformers.models.qwen2_5_vl.configuration_qwen2_5_vl import Qwen2_5_VLConfig
 from transformers.models.qwen2_5_vl.modeling_qwen2_5_vl import Qwen2_5_VLForConditionalGeneration
 
+from hyperflare_diffusion_recipes.components.mxfp8 import (
+    MXFP8Linear,
+    MXFP8WorkspacePool,
+    quantize_module_linears_to_mxfp8,
+)
+from hyperflare_diffusion_recipes.components.nvfp4 import (
+    NVFP4Linear,
+    NVFP4WorkspacePool,
+    quantize_module_linears_to_nvfp4,
+)
 from hyperflare_diffusion_recipes.components.philox import PhiloxGaussianNoise
 from hyperflare_diffusion_recipes.components.preparation import (
     COMPLETION_RECORD_FIELDS,
@@ -91,6 +109,7 @@ from hyperflare_diffusion_recipes.recipes.qwen_image_edit.model import (
     QwenEditVisionState,
 )
 from hyperflare_diffusion_recipes.recipes.qwen_image_edit.recipe import (
+    DEFAULT_QUANTIZATION,
     DEFAULT_TRUE_CFG_SCALE,
     ENCODER_SEQ_LEN,
     INPUT_TEXT_BUCKETS,
@@ -99,6 +118,7 @@ from hyperflare_diffusion_recipes.recipes.qwen_image_edit.recipe import (
     MIN_STEPS,
     MIN_TRUE_CFG_SCALE,
     PATCH_STRIDE,
+    QUANTIZATION_CHOICES,
     QWEN_IMAGE_EDIT_CHAT_TEMPLATE,
     QWEN_IMAGE_EDIT_SYSTEM_PROMPT,
     RECIPE,
@@ -196,6 +216,96 @@ QWEN_IMAGE_EDIT_IMAGE_SPEC = ImageProcessorSpec(
 )
 
 
+def is_qwen_edit_text_quantized_linear(module_name: str, linear: nn.Linear) -> bool:
+    """Return True for 128-aligned `language_model.layers.*` BF16 projections."""
+    return (
+        module_name.startswith("layers.")
+        and linear.in_features % 128 == 0
+        and linear.out_features % 128 == 0
+    )
+
+
+def is_qwen_edit_dit_quantized_linear(module_name: str, linear: nn.Linear) -> bool:
+    """Return True for 128-aligned `transformer.transformer_blocks.*` projections (including `img_mod.1` and `txt_mod.1`)."""
+    return (
+        module_name.startswith("transformer_blocks.")
+        and linear.in_features % 128 == 0
+        and linear.out_features % 128 == 0
+    )
+
+
+def _qwen_edit_workspace_initial_bytes(
+    *,
+    max_tokens: int,
+    max_hidden: int,
+) -> int:
+    """Size the shared `b12x` blockscaled workspace buffer across text-encoder and DiT GEMM shapes."""
+    if max_hidden >= 1024:
+        return max(32 << 20, int(max_tokens) * int(max_hidden) * 2)
+    return max(8 << 20, int(max_tokens) * int(max_hidden) * 4)
+
+
+def _build_quantization_workspace_pool(
+    quantization: str,
+    *,
+    device: torch.device,
+    initial_bytes: int,
+    core_storage: Any,
+) -> MXFP8WorkspacePool | NVFP4WorkspacePool | None:
+    if quantization == "bf16":
+        return None
+    if quantization == "mxfp8":
+        return MXFP8WorkspacePool(device, initial_bytes=initial_bytes, core_storage=core_storage)
+    if quantization == "nvfp4":
+        return NVFP4WorkspacePool(device, initial_bytes=initial_bytes, core_storage=core_storage)
+    raise ValueError(f"unsupported quantization {quantization!r}; expected one of {QUANTIZATION_CHOICES}")
+
+
+def _discover_component_safetensors(component_dir: Path) -> list[Path]:
+    """Resolve ordered safetensors shard paths inside a Transformers or Diffusers component directory."""
+    for index_name in (
+        "diffusion_pytorch_model.safetensors.index.json",
+        "model.safetensors.index.json",
+    ):
+        index_path = component_dir / index_name
+        if index_path.is_file():
+            index_data = json.loads(index_path.read_text(encoding="utf-8"))
+            weight_map = index_data.get("weight_map", {})
+            shard_names = sorted(set(weight_map.values()))
+            if not shard_names:
+                raise FileNotFoundError(f"safetensors index {index_path} lists no weight shards")
+            shards = [component_dir / name for name in shard_names]
+            missing = [str(p) for p in shards if not p.is_file()]
+            if missing:
+                raise FileNotFoundError(f"missing safetensors shard(s) in {component_dir}: {missing}")
+            return shards
+
+    for single_name in ("diffusion_pytorch_model.safetensors", "model.safetensors"):
+        single_file = component_dir / single_name
+        if single_file.is_file():
+            return [single_file]
+
+    discovered = sorted(component_dir.glob("*.safetensors"))
+    if not discovered:
+        raise FileNotFoundError(f"no .safetensors files found in {component_dir}")
+    return discovered
+
+
+def _normalize_qwen25_vl_checkpoint_key(raw_key: str) -> str | None:
+    """Map Qwen2.5-VL safetensors keys onto `Qwen2_5_VLForConditionalGeneration` while skipping `lm_head`."""
+    if raw_key.startswith(("lm_head.", "model.language_model.lm_head.", "language_model.lm_head.")):
+        return None
+    if raw_key.startswith("visual."):
+        return f"model.{raw_key}"
+    if raw_key.startswith(("model.visual.", "model.language_model.")):
+        return raw_key
+    if raw_key.startswith("model."):
+        return f"model.language_model.{raw_key.removeprefix('model.')}"
+    if raw_key.startswith(("embed_tokens.", "layers.", "norm.")):
+        return f"model.language_model.{raw_key}"
+    return raw_key
+
+
 def _materialize_tensor(
     src: torch.Tensor,
     *,
@@ -217,8 +327,10 @@ def _move_module_persistent(
     device: torch.device,
     core_storage: Any,
 ) -> None:
-    """Materialize every parameter and buffer of `module` onto `device` (persistent when exporting)."""
+    """Materialize every BF16/FP32 parameter and buffer of `module` onto `device` (persistent when exporting)."""
     for sub in module.modules():
+        if isinstance(sub, (MXFP8Linear, NVFP4Linear)):
+            continue
         for name, param in list(sub._parameters.items()):
             if param is None:
                 continue
@@ -228,6 +340,290 @@ def _move_module_persistent(
             if buf is None:
                 continue
             sub._buffers[name] = _materialize_tensor(buf.data, device=device, dtype=buf.dtype, core_storage=core_storage)
+
+
+def _quantize_linear_tensor(
+    cpu_weight: torch.Tensor,
+    *,
+    quantization: str,
+    workspace_pool: MXFP8WorkspacePool | NVFP4WorkspacePool,
+    core_storage: Any,
+) -> MXFP8Linear | NVFP4Linear:
+    if quantization == "mxfp8":
+        assert isinstance(workspace_pool, MXFP8WorkspacePool)
+        return MXFP8Linear.from_bf16_tensor(
+            cpu_weight,
+            bias=None,
+            workspace_pool=workspace_pool,
+            core_storage=core_storage,
+        )
+    if quantization == "nvfp4":
+        assert isinstance(workspace_pool, NVFP4WorkspacePool)
+        return NVFP4Linear.from_bf16_tensor(
+            cpu_weight,
+            bias=None,
+            workspace_pool=workspace_pool,
+            core_storage=core_storage,
+        )
+    raise ValueError(f"unexpected online quantization mode {quantization!r}")
+
+
+def load_qwen_edit_text_encoder_streaming(
+    text_encoder_dir: str | Path,
+    *,
+    device: torch.device | str,
+    dtype: torch.dtype = torch.bfloat16,
+    quantization: str = DEFAULT_QUANTIZATION,
+    workspace_pool: MXFP8WorkspacePool | NVFP4WorkspacePool | None = None,
+    core_storage: Any = None,
+) -> Qwen2_5_VLForConditionalGeneration:
+    """Stream `Qwen2_5_VLForConditionalGeneration` shards onto `device`, dropping `lm_head` and quantizing `language_model.layers.*`."""
+    if quantization not in QUANTIZATION_CHOICES:
+        raise ValueError(f"unsupported quantization {quantization!r}; expected one of {QUANTIZATION_CHOICES}")
+    if quantization != "bf16" and workspace_pool is None:
+        raise ValueError(f"load_qwen_edit_text_encoder_streaming requires workspace_pool when quantization={quantization!r}")
+
+    directory = Path(text_encoder_dir)
+    config_path = directory / "config.json"
+    if not config_path.is_file():
+        raise FileNotFoundError(f"missing Qwen2.5-VL text_encoder config: {config_path}")
+    vl_cfg = Qwen2_5_VLConfig.from_dict(json.loads(config_path.read_text(encoding="utf-8")))
+
+    torch_device = torch.device(device)
+    with torch.device("meta"):
+        text_encoder = Qwen2_5_VLForConditionalGeneration(vl_cfg)
+    if hasattr(text_encoder, "lm_head"):
+        delattr(text_encoder, "lm_head")
+
+    vis_rot = text_encoder.model.visual.rotary_pos_emb
+    text_encoder.model.visual.rotary_pos_emb = type(vis_rot)(vis_rot.config)
+    _move_module_persistent(text_encoder.model.visual.rotary_pos_emb, device=torch_device, core_storage=core_storage)
+
+    lm_rot = text_encoder.model.language_model.rotary_emb
+    text_encoder.model.language_model.rotary_emb = type(lm_rot)(lm_rot.config)
+    _move_module_persistent(text_encoder.model.language_model.rotary_emb, device=torch_device, core_storage=core_storage)
+
+    shards = _discover_component_safetensors(directory)
+    pending_biases: dict[str, torch.Tensor] = {}
+
+    for shard_path in shards:
+        with safe_open(str(shard_path), framework="pt", device="cpu") as reader:
+            for raw_key in reader.keys():
+                key = _normalize_qwen25_vl_checkpoint_key(raw_key)
+                if key is None:
+                    continue
+                module_path, attr_name = key.rsplit(".", 1) if "." in key else ("", key)
+                parent_path, _, child_attr = module_path.rpartition(".")
+                parent_mod = text_encoder.get_submodule(parent_path) if parent_path else text_encoder
+                target_mod = getattr(parent_mod, child_attr) if child_attr else text_encoder
+
+                lm_rel = (
+                    module_path.removeprefix("model.language_model.")
+                    if module_path.startswith("model.language_model.")
+                    else ""
+                )
+                is_quant_target = quantization != "bf16" and (
+                    isinstance(target_mod, (MXFP8Linear, NVFP4Linear))
+                    or (
+                        isinstance(target_mod, nn.Linear)
+                        and bool(lm_rel)
+                        and is_qwen_edit_text_quantized_linear(lm_rel, target_mod)
+                    )
+                )
+
+                if is_quant_target:
+                    assert workspace_pool is not None
+                    cpu_tensor = reader.get_tensor(raw_key)
+                    if attr_name == "weight":
+                        if not isinstance(target_mod, nn.Linear):
+                            raise RuntimeError(
+                                f"expected nn.Linear at {module_path!r}, found {type(target_mod).__name__}"
+                            )
+                        if tuple(cpu_tensor.shape) != tuple(target_mod.weight.shape):
+                            raise RuntimeError(
+                                f"shape mismatch for {raw_key!r}: checkpoint has {tuple(cpu_tensor.shape)}, "
+                                f"model expects {tuple(target_mod.weight.shape)}"
+                            )
+                        quantized = _quantize_linear_tensor(
+                            cpu_tensor,
+                            quantization=quantization,
+                            workspace_pool=workspace_pool,
+                            core_storage=core_storage,
+                        )
+                        del cpu_tensor
+                        deferred_bias = pending_biases.pop(module_path, None)
+                        if deferred_bias is not None:
+                            quantized.bias = nn.Parameter(deferred_bias, requires_grad=False)
+                        setattr(parent_mod, child_attr, quantized)
+                        continue
+                    if attr_name == "bias":
+                        bias_tensor = _materialize_tensor(
+                            cpu_tensor, device=torch_device, dtype=torch.bfloat16, core_storage=core_storage
+                        )
+                        del cpu_tensor
+                        if isinstance(target_mod, (MXFP8Linear, NVFP4Linear)):
+                            target_mod.bias = nn.Parameter(bias_tensor, requires_grad=False)
+                        else:
+                            pending_biases[module_path] = bias_tensor
+                        continue
+
+                owner = text_encoder.get_submodule(module_path) if module_path else text_encoder
+                existing = owner._parameters.get(attr_name)
+                if existing is None:
+                    raise KeyError(
+                        f"unexpected checkpoint parameter {raw_key!r} (mapped to {key!r}) on Qwen2_5_VLForConditionalGeneration"
+                    )
+                cpu_tensor = reader.get_tensor(raw_key)
+                if tuple(cpu_tensor.shape) != tuple(existing.shape):
+                    raise RuntimeError(
+                        f"shape mismatch for {raw_key!r}: checkpoint has {tuple(cpu_tensor.shape)}, "
+                        f"model expects {tuple(existing.shape)}"
+                    )
+                materialized = _materialize_tensor(
+                    cpu_tensor,
+                    device=torch_device,
+                    dtype=dtype,
+                    core_storage=core_storage,
+                )
+                del cpu_tensor
+                owner._parameters[attr_name] = nn.Parameter(materialized, requires_grad=False)
+
+    if pending_biases:
+        raise RuntimeError(f"quantized text-encoder linear biases arrived without weights: {sorted(pending_biases)}")
+
+    meta_params = [name for name, p in text_encoder.named_parameters() if p.is_meta]
+    meta_buffers = [name for name, b in text_encoder.named_buffers() if b.is_meta]
+    if meta_params or meta_buffers:
+        raise RuntimeError(
+            f"unmaterialized meta tensors remain on Qwen2_5_VLForConditionalGeneration: "
+            f"params={meta_params}, buffers={meta_buffers}"
+        )
+
+    text_encoder.eval()
+    return text_encoder
+
+
+def load_qwen_edit_transformer_streaming(
+    transformer_dir: str | Path,
+    *,
+    device: torch.device | str,
+    dtype: torch.dtype = torch.bfloat16,
+    quantization: str = DEFAULT_QUANTIZATION,
+    workspace_pool: MXFP8WorkspacePool | NVFP4WorkspacePool | None = None,
+    core_storage: Any = None,
+) -> QwenImageTransformer2DModel:
+    """Stream `QwenImageTransformer2DModel` shards onto `device`, quantizing 128-aligned `transformer_blocks.*` linears."""
+    if quantization not in QUANTIZATION_CHOICES:
+        raise ValueError(f"unsupported quantization {quantization!r}; expected one of {QUANTIZATION_CHOICES}")
+    if quantization != "bf16" and workspace_pool is None:
+        raise ValueError(f"load_qwen_edit_transformer_streaming requires workspace_pool when quantization={quantization!r}")
+
+    directory = Path(transformer_dir)
+    config_path = directory / "config.json"
+    if not config_path.is_file():
+        raise FileNotFoundError(f"missing QwenImageTransformer2DModel config: {config_path}")
+    dit_cfg = json.loads(config_path.read_text(encoding="utf-8"))
+
+    torch_device = torch.device(device)
+    with torch.device("meta"):
+        transformer = QwenImageTransformer2DModel.from_config(dit_cfg)
+
+    pos_emb = transformer.pos_embed
+    transformer.pos_embed = type(pos_emb)(
+        theta=pos_emb.theta,
+        axes_dim=list(pos_emb.axes_dim),
+        scale_rope=pos_emb.scale_rope,
+    )
+
+    shards = _discover_component_safetensors(directory)
+    pending_biases: dict[str, torch.Tensor] = {}
+
+    for shard_path in shards:
+        with safe_open(str(shard_path), framework="pt", device="cpu") as reader:
+            for key in reader.keys():
+                module_path, attr_name = key.rsplit(".", 1) if "." in key else ("", key)
+                parent_path, _, child_attr = module_path.rpartition(".")
+                parent_mod = transformer.get_submodule(parent_path) if parent_path else transformer
+                target_mod = getattr(parent_mod, child_attr) if child_attr else transformer
+
+                is_quant_target = quantization != "bf16" and (
+                    isinstance(target_mod, (MXFP8Linear, NVFP4Linear))
+                    or (
+                        isinstance(target_mod, nn.Linear)
+                        and is_qwen_edit_dit_quantized_linear(module_path, target_mod)
+                    )
+                )
+
+                if is_quant_target:
+                    assert workspace_pool is not None
+                    cpu_tensor = reader.get_tensor(key)
+                    if attr_name == "weight":
+                        if not isinstance(target_mod, nn.Linear):
+                            raise RuntimeError(
+                                f"expected nn.Linear at {module_path!r}, found {type(target_mod).__name__}"
+                            )
+                        if tuple(cpu_tensor.shape) != tuple(target_mod.weight.shape):
+                            raise RuntimeError(
+                                f"shape mismatch for {key!r}: checkpoint has {tuple(cpu_tensor.shape)}, "
+                                f"model expects {tuple(target_mod.weight.shape)}"
+                            )
+                        quantized = _quantize_linear_tensor(
+                            cpu_tensor,
+                            quantization=quantization,
+                            workspace_pool=workspace_pool,
+                            core_storage=core_storage,
+                        )
+                        del cpu_tensor
+                        deferred_bias = pending_biases.pop(module_path, None)
+                        if deferred_bias is not None:
+                            quantized.bias = nn.Parameter(deferred_bias, requires_grad=False)
+                        setattr(parent_mod, child_attr, quantized)
+                        continue
+                    if attr_name == "bias":
+                        bias_tensor = _materialize_tensor(
+                            cpu_tensor, device=torch_device, dtype=torch.bfloat16, core_storage=core_storage
+                        )
+                        del cpu_tensor
+                        if isinstance(target_mod, (MXFP8Linear, NVFP4Linear)):
+                            target_mod.bias = nn.Parameter(bias_tensor, requires_grad=False)
+                        else:
+                            pending_biases[module_path] = bias_tensor
+                        continue
+
+                owner = transformer.get_submodule(module_path) if module_path else transformer
+                existing = owner._parameters.get(attr_name)
+                if existing is None:
+                    raise KeyError(
+                        f"unexpected checkpoint parameter {key!r} not present on QwenImageTransformer2DModel"
+                    )
+                cpu_tensor = reader.get_tensor(key)
+                if tuple(cpu_tensor.shape) != tuple(existing.shape):
+                    raise RuntimeError(
+                        f"shape mismatch for {key!r}: checkpoint has {tuple(cpu_tensor.shape)}, "
+                        f"model expects {tuple(existing.shape)}"
+                    )
+                materialized = _materialize_tensor(
+                    cpu_tensor,
+                    device=torch_device,
+                    dtype=dtype,
+                    core_storage=core_storage,
+                )
+                del cpu_tensor
+                owner._parameters[attr_name] = nn.Parameter(materialized, requires_grad=False)
+
+    if pending_biases:
+        raise RuntimeError(f"quantized DiT linear biases arrived without weights: {sorted(pending_biases)}")
+
+    meta_params = [name for name, p in transformer.named_parameters() if p.is_meta]
+    meta_buffers = [name for name, b in transformer.named_buffers() if b.is_meta]
+    if meta_params or meta_buffers:
+        raise RuntimeError(
+            f"unmaterialized meta tensors remain on QwenImageTransformer2DModel: "
+            f"params={meta_params}, buffers={meta_buffers}"
+        )
+
+    transformer.eval()
+    return transformer
 
 
 def declare_qwen_image_edit_weights(
@@ -398,7 +794,7 @@ class _QwenEditExecutionBuffers:
         result.update(self.rgb_outputs)
         return result
 
-    def zero_ranges(self) -> tuple[tuple[int, int], ...]:
+    def zero_ranges(self, *, extra_tensors: Sequence[torch.Tensor] = ()) -> tuple[tuple[int, int], ...]:
         zero_tensors: list[torch.Tensor] = [
             self.frame_index,
             self.submission_sequence,
@@ -425,14 +821,9 @@ class _QwenEditExecutionBuffers:
             self.vision_inputs.vision_num_patches,
             self.vision_inputs.vision_generation,
             self.vision_inputs.vision_feature_offset,
-            self.vision_state.generation,
-            self.vision_state.count,
-            self.vision_state.vit_features,
-            self.vision_state.vit_grid,
-            self.vision_state.vae_latents,
-            self.vision_state.vae_grid,
-            self.vision_state.raw_features,
+            *self.vision_state.zero_tensors(),
             *self.rgb_outputs.values(),
+            *extra_tensors,
         ]
         return storage_ranges(zero_tensors)
 
@@ -461,7 +852,7 @@ def _resolve_active_rows(
 
 
 class _QwenEditEncodeForward(nn.Module):
-    """CUDA-graph-capturable `DIFFUSION_ENCODE` callable with on-device vision compaction & uncond."""
+    """CUDA-graph-capturable `DIFFUSION_ENCODE` callable with multi-image compaction & unconditional CFG."""
 
     def __init__(
         self,
@@ -485,6 +876,11 @@ class _QwenEditEncodeForward(nn.Module):
         self.register_buffer("zero_generated", torch.zeros((1,), dtype=torch.int64, device=device), persistent=False)
         self.register_buffer(
             "token_positions", torch.arange(self.token_capacity, dtype=torch.int32, device=device), persistent=False
+        )
+        self.register_buffer(
+            "img_arange",
+            torch.arange(buffers.vision_state.max_images, dtype=torch.int32, device=device),
+            persistent=False,
         )
         self.register_buffer(
             "status_running", torch.tensor([STATUS_RUNNING], dtype=torch.int64, device=device), persistent=False
@@ -511,41 +907,77 @@ class _QwenEditEncodeForward(nn.Module):
         raw_slot = b.row_slot_ids[:1].to(torch.long)
         slot = raw_slot.clamp(0, b.slots - 1)
         row_gen = b.row_generations[:1].to(torch.int64)
+        safe_fslot = fslot.clamp(0, vs.feature_slots - 1)
+
+        slot_gen = vs.generation.index_select(0, slot)
+        slot_cnt = vs.count.index_select(0, slot)
+        fslot_imgs = vs.image_count.index_select(0, safe_fslot)
+        fslot_gen = vs.fslot_generation.index_select(0, safe_fslot)
+        fslot_own = vs.fslot_owner.index_select(0, safe_fslot).to(torch.long)
 
         vision_owned = (
             (raw_slot >= 0)
             & (raw_slot < b.slots)
             & (fslot < vs.feature_slots)
-            & (vs.generation[slot] == row_gen)
-            & (vs.count[slot] > 0)
+            & (slot_gen == row_gen)
+            & (slot_cnt > 0)
+            & (fslot_gen == row_gen)
+            & (fslot_own == raw_slot)
+            & (fslot_imgs >= 1)
+            & (fslot_imgs <= vs.max_images)
         )
         cond_live = self.token_positions < raw_len
-        max_vis = vs.count[slot].clamp(0, self.features_per_request)
+        max_vis = slot_cnt.clamp(0, self.features_per_request)
         vis_indices_valid = (
             ~cond_live
             | (raw_vis == -1)
             | (has_vision_slot & vision_owned & (raw_vis >= 0) & (raw_vis < max_vis))
         ).all()
-        vision_valid = (~has_vision_slot | vision_owned) & vis_indices_valid
+        num_vis_tokens = (cond_live & (raw_vis >= 0)).sum().reshape(1)
+        vis_count_matches = (~has_vision_slot & (num_vis_tokens == 0)) | (
+            has_vision_slot & (num_vis_tokens == slot_cnt.to(torch.int64))
+        )
+        vision_valid = (~has_vision_slot | vision_owned) & vis_indices_valid & vis_count_matches
 
-        has_ref_image = (has_vision_slot & vision_valid & (cond_live & (raw_vis >= 0)).any()).reshape(1)
-        safe_fslot = fslot.clamp(0, vs.feature_slots - 1)
-        vit_features = vs.vit_features.index_select(0, safe_fslot).squeeze(0)
-        vit_grid = vs.vit_grid.index_select(0, safe_fslot).squeeze(0)
-        ref_latents = vs.vae_latents.index_select(0, safe_fslot)
-        ref_grid = vs.vae_grid.index_select(0, safe_fslot)
+        has_any_ref = (has_vision_slot & vision_valid & (num_vis_tokens > 0)).reshape(1)
+        ref_count = torch.where(has_any_ref, fslot_imgs, torch.zeros_like(fslot_imgs)).to(torch.int32)
+        active_imgs = self.img_arange < ref_count  # bool[max_images]
 
-        ref_latents = torch.where(has_ref_image.view(1, 1, 1), ref_latents, 0).contiguous()
-        ref_grid = torch.where(has_ref_image.view(1, 1), ref_grid, 0).to(torch.int32).contiguous()
+        vit_features = torch.where(
+            active_imgs.view(vs.max_images, 1, 1),
+            vs.vit_features.index_select(0, safe_fslot).squeeze(0),
+            0,
+        )
+        vit_grids = torch.where(
+            active_imgs.view(vs.max_images, 1),
+            vs.vit_grid.index_select(0, safe_fslot).squeeze(0),
+            0,
+        )
+        raw_features = torch.where(
+            active_imgs,
+            vs.raw_features.index_select(0, safe_fslot).squeeze(0),
+            0,
+        )
+        ref_latents = torch.where(
+            active_imgs.view(1, vs.max_images, 1, 1),
+            vs.vae_latents.index_select(0, safe_fslot),
+            0,
+        ).contiguous()
+        ref_grids = torch.where(
+            active_imgs.view(1, vs.max_images, 1),
+            vs.vae_grid.index_select(0, safe_fslot),
+            0,
+        ).to(torch.int32).contiguous()
 
-        safe_vis = torch.where(has_ref_image, raw_vis, -1)
+        safe_vis = torch.where(has_any_ref, raw_vis, -1)
         cond_emb, cond_eff, uncond_emb, uncond_eff = self.encoder(
             raw_ids,
             raw_len,
             safe_vis,
-            has_ref_image,
+            ref_count,
             vit_features,
-            vit_grid,
+            vit_grids,
+            raw_features,
         )
 
         seed = b.sampling_seed[:1].reshape(1, 1).to(torch.int64)
@@ -558,9 +990,9 @@ class _QwenEditEncodeForward(nn.Module):
         arena.scatter_region("uncond_prompt_embeds", uncond_emb, state_rows, write_active, allow_zero=False)
         arena.scatter_region("uncond_text_length", uncond_eff, state_rows, write_active, allow_zero=False)
         arena.scatter_region("ref_latents", ref_latents, state_rows, write_active, allow_zero=False)
-        arena.scatter_region("ref_grid", ref_grid, state_rows, write_active, allow_zero=False)
+        arena.scatter_region("ref_grids", ref_grids, state_rows, write_active, allow_zero=False)
         arena.scatter_region(
-            "has_ref_image", has_ref_image.to(torch.int32).reshape(1, 1), state_rows, write_active, allow_zero=False
+            "ref_count", ref_count.reshape(1, 1), state_rows, write_active, allow_zero=False
         )
         arena.scatter_region("step_index", zero_step, state_rows, write_active, allow_zero=False)
         arena.scatter_region("seed", seed, state_rows, write_active, allow_zero=False)
@@ -601,6 +1033,7 @@ class _QwenEditDenoiseForward(nn.Module):
         self.patch_dim = int(patch_dim)
         self.prompt_shape = buffers.arena.layout.region("prompt_embeds").shape
         self.ref_shape = buffers.arena.layout.region("ref_latents").shape
+        self.ref_grids_shape = buffers.arena.layout.region("ref_grids").shape
         self.prompt_dtype = prompt_dtype
 
         device = buffers.frame_index.device
@@ -621,8 +1054,8 @@ class _QwenEditDenoiseForward(nn.Module):
         cond_len = torch.empty((1, 1), dtype=torch.int32, device=device)
         uncond_len = torch.empty((1, 1), dtype=torch.int32, device=device)
         ref_latents = torch.empty((1, *self.ref_shape), dtype=self.prompt_dtype, device=device)
-        ref_grid = torch.empty((1, 2), dtype=torch.int32, device=device)
-        has_ref = torch.empty((1, 1), dtype=torch.int32, device=device)
+        ref_grids = torch.empty((1, *self.ref_grids_shape), dtype=torch.int32, device=device)
+        ref_count = torch.empty((1, 1), dtype=torch.int32, device=device)
         stored_latents = torch.empty((1, self.patch_tokens, self.patch_dim), dtype=torch.float32, device=device)
 
         arena.gather_region("prompt_embeds", safe_state_rows, cond_embeds)
@@ -630,8 +1063,8 @@ class _QwenEditDenoiseForward(nn.Module):
         arena.gather_region("uncond_prompt_embeds", safe_state_rows, uncond_embeds)
         arena.gather_region("uncond_text_length", safe_state_rows, uncond_len)
         arena.gather_region("ref_latents", safe_state_rows, ref_latents)
-        arena.gather_region("ref_grid", safe_state_rows, ref_grid)
-        arena.gather_region("has_ref_image", safe_state_rows, has_ref)
+        arena.gather_region("ref_grids", safe_state_rows, ref_grids)
+        arena.gather_region("ref_count", safe_state_rows, ref_count)
         arena.gather_region("latents", safe_state_rows, stored_latents)
 
         step_index = b.diffusion_step_index[:1]
@@ -643,8 +1076,8 @@ class _QwenEditDenoiseForward(nn.Module):
         next_latents = self.denoiser(
             current_latents,
             ref_latents,
-            ref_grid.squeeze(0),
-            has_ref.reshape(1),
+            ref_grids.squeeze(0),
+            ref_count.reshape(1),
             cond_embeds,
             cond_len.reshape(1),
             uncond_embeds,
@@ -739,6 +1172,8 @@ def _qwen_edit_identity(
     default_steps: int,
     encoder_seq_len: int,
     drop_idx: int,
+    max_images: int,
+    quantization: str,
 ) -> str:
     payload = json.dumps(
         {
@@ -749,7 +1184,9 @@ def _qwen_edit_identity(
             "default_steps": int(default_steps),
             "encoder_seq_len": int(encoder_seq_len),
             "drop_idx": int(drop_idx),
-            "contract": "qwen-image-edit-2509.v1",
+            "max_images": int(max_images),
+            "quantization": str(quantization),
+            "contract": "qwen-image-edit-2509.v2",
         },
         sort_keys=True,
     )
@@ -791,15 +1228,23 @@ def prepare_from_modules(
     vit_patch_capacity: int = VIT_PATCH_CAPACITY,
     encoder_seq_len: int = ENCODER_SEQ_LEN,
     drop_idx_override: int | None = None,
+    workspace_pool: MXFP8WorkspacePool | NVFP4WorkspacePool | None = None,
+    streamed_persistent: bool = False,
     progress: Any = None,
 ) -> PreparedModel:
     """Capture Qwen-Image-Edit `VISION`, `ENCODE`, `DENOISE`, and `DECODE` graphs over shared weights."""
     del progress
     params = config.parameters
+    quantization = params.quantization
+    if quantization not in QUANTIZATION_CHOICES:
+        raise ValueError(f"unsupported quantization {quantization!r}; expected one of {QUANTIZATION_CHOICES}")
+    if max_images < 1:
+        raise ValueError(f"max_images must be at least 1, got {max_images}")
+
     torch_device = torch.device("cuda", config.device)
     torch.cuda.set_device(torch_device)
 
-    # Drop unused autoregressive lm_head before moving resident weights to GPU.
+    # Drop unused autoregressive lm_head before materializing resident weights onto GPU.
     if hasattr(text_encoder, "lm_head"):
         delattr(text_encoder, "lm_head")
 
@@ -808,6 +1253,7 @@ def prepare_from_modules(
     vocab_size = int(language_model.config.vocab_size)
     text_embed_dim = int(language_model.config.hidden_size)
     patch_dim = int(transformer.config.in_channels)
+    dit_inner_dim = int(transformer.config.num_attention_heads) * int(transformer.config.attention_head_dim)
 
     resolutions = resolution_specs_from_canvas(params.resolutions.parsed(), patch_stride=PATCH_STRIDE)
     if not resolutions:
@@ -817,13 +1263,66 @@ def prepare_from_modules(
     max_input_tokens = resolved_text_buckets[-1]
     resolved_patch_caps = tuple(sorted(set(int(c) for c in patch_capacities)))
     max_patches = resolved_patch_caps[-1]
-    max_ref_tokens = max(max((h // PATCH_STRIDE) * (w // PATCH_STRIDE) for w, h in vae_canvases), max(r.patch_tokens for r in resolutions))
+    max_out_tokens = max(r.patch_tokens for r in resolutions)
+    max_ref_tokens = max(
+        max((h // PATCH_STRIDE) * (w // PATCH_STRIDE) for w, h in vae_canvases),
+        max_out_tokens,
+    )
     max_vit_tokens = int(vit_patch_capacity) // VISION_PATCHES_PER_FEATURE
 
-    # Materialize weights onto target CUDA device (persistent storage during export).
-    _move_module_persistent(visual, device=torch_device, core_storage=core_storage)
-    _move_module_persistent(language_model, device=torch_device, core_storage=core_storage)
-    _move_module_persistent(transformer, device=torch_device, core_storage=core_storage)
+    if quantization != "bf16":
+        if workspace_pool is None:
+            max_gemm_tokens = max(
+                2 * int(encoder_seq_len),
+                max_out_tokens + int(max_images) * max_ref_tokens,
+            )
+            max_gemm_hidden = max(
+                text_embed_dim,
+                int(language_model.config.intermediate_size),
+                dit_inner_dim * 4,
+            )
+            workspace_pool = _build_quantization_workspace_pool(
+                quantization,
+                device=torch_device,
+                initial_bytes=_qwen_edit_workspace_initial_bytes(
+                    max_tokens=max_gemm_tokens,
+                    max_hidden=max_gemm_hidden,
+                ),
+                core_storage=core_storage,
+            )
+        if quantization == "mxfp8":
+            assert isinstance(workspace_pool, MXFP8WorkspacePool)
+            quantize_module_linears_to_mxfp8(
+                language_model,
+                workspace_pool=workspace_pool,
+                predicate=is_qwen_edit_text_quantized_linear,
+                core_storage=core_storage,
+            )
+            quantize_module_linears_to_mxfp8(
+                transformer,
+                workspace_pool=workspace_pool,
+                predicate=is_qwen_edit_dit_quantized_linear,
+                core_storage=core_storage,
+            )
+        elif quantization == "nvfp4":
+            assert isinstance(workspace_pool, NVFP4WorkspacePool)
+            quantize_module_linears_to_nvfp4(
+                language_model,
+                workspace_pool=workspace_pool,
+                predicate=is_qwen_edit_text_quantized_linear,
+                core_storage=core_storage,
+            )
+            quantize_module_linears_to_nvfp4(
+                transformer,
+                workspace_pool=workspace_pool,
+                predicate=is_qwen_edit_dit_quantized_linear,
+                core_storage=core_storage,
+            )
+
+    if not streamed_persistent:
+        _move_module_persistent(visual, device=torch_device, core_storage=core_storage)
+        _move_module_persistent(language_model, device=torch_device, core_storage=core_storage)
+        _move_module_persistent(transformer, device=torch_device, core_storage=core_storage)
     _move_module_persistent(vae, device=torch_device, core_storage=core_storage)
     gc.collect()
     visual.eval()
@@ -846,7 +1345,7 @@ def prepare_from_modules(
     max_shift = float(sched_cfg.get("max_shift", 0.9))
     shift_terminal = float(sched_cfg.get("shift_terminal", 0.02))
 
-    # Allocate execution buffers, diffusion STATE_ROWS arena, and vision state.
+    # Allocate execution buffers, multi-image diffusion STATE_ROWS arena, and vision state.
     slots = request_capacity(config.max_active)
     image_slots = image_capacity(config.max_active)
     state_rows = 1 + slots
@@ -861,9 +1360,9 @@ def prepare_from_modules(
         extra_regions=(
             ("uncond_prompt_embeds", prompt_shape, config.dtype),
             ("uncond_text_length", (1,), torch.int32),
-            ("ref_latents", (max_ref_tokens, patch_dim), config.dtype),
-            ("ref_grid", (2,), torch.int32),
-            ("has_ref_image", (1,), torch.int32),
+            ("ref_latents", (int(max_images), max_ref_tokens, patch_dim), config.dtype),
+            ("ref_grids", (int(max_images), 2), torch.int32),
+            ("ref_count", (1,), torch.int32),
         ),
     )
     arena = DiffusionStateArena.allocate(
@@ -881,6 +1380,7 @@ def prepare_from_modules(
     vision_state = QwenEditVisionState.allocate(
         feature_slots=image_slots,
         request_slots=slots,
+        max_images=int(max_images),
         device=torch_device,
         dtype=config.dtype,
         max_vit_tokens=max_vit_tokens,
@@ -941,6 +1441,7 @@ def prepare_from_modules(
         drop_idx=drop_idx,
         encoder_seq_len=encoder_seq_len,
         max_vit_tokens=max_vit_tokens,
+        max_images=int(max_images),
         image_token_id=image_token_id,
         vision_end_token_id=vision_end_id,
         empty_t2i_token_ids=empty_t2i_ids,
@@ -953,6 +1454,7 @@ def prepare_from_modules(
             resolutions=tuple((r.width, r.height) for r in group),
             max_prompt_tokens=stored_prompt_tokens,
             max_ref_tokens=max_ref_tokens,
+            max_images=int(max_images),
             base_image_seq_len=base_image_seq_len,
             max_image_seq_len=max_image_seq_len,
             base_shift=base_shift,
@@ -980,6 +1482,7 @@ def prepare_from_modules(
             frame_index=buffers.frame_index,
             submission_sequence=buffers.submission_sequence,
             slots=slots,
+            features_per_request=features_per_request,
         )
         signatures[name] = GraphSignature(
             kind="vision",
@@ -1046,30 +1549,7 @@ def prepare_from_modules(
             )
         ]
 
-    # Register integer/byte execution and module buffers as numeric storage.
     buffer_dict = buffers.as_buffer_dict()
-    register_numeric_buffers(
-        [
-            *buffer_dict.values(),
-            arena.memory_capacity,
-            *vision_state.numeric_tensors(),
-        ],
-        core_storage=core_storage,
-    )
-    register_module_numeric_buffers(
-        [
-            visual,
-            language_model,
-            transformer,
-            vae,
-            text_stage,
-            *vision_encoders.values(),
-            *denoise_modules.values(),
-            *decode_modules.values(),
-            *forwards.values(),
-        ],
-        core_storage=core_storage,
-    )
 
     def _seed_for_graph(graph_name: str) -> None:
         sig = signatures[graph_name]
@@ -1123,25 +1603,58 @@ def prepare_from_modules(
         buffers.prefill_positions.zero_()
         buffers.vision_token_indices.fill_(-1)
         vision_state.feature_slot.fill_(-1)
-        # Seed valid lengths in state_pool row 1 so DENOISE warmup/capture has valid text_length >= 1.
         arena.slot_view(1, "text_length").fill_(4)
         arena.slot_view(1, "uncond_text_length").fill_(4)
-        arena.slot_view(1, "has_ref_image").fill_(0)
-        arena.slot_view(1, "ref_grid").fill_(1)
+        arena.slot_view(1, "ref_count").fill_(0)
+        arena.slot_view(1, "ref_grids").fill_(1)
 
     stream = torch.cuda.Stream(device=torch_device)
     graph_pool = torch.cuda.graph_pool_handle() if core_storage is None else core_storage.graph_pool.id
     graphs: dict[str, torch.cuda.CUDAGraph] = {}
-
     effective_retain = bool(config.retain_graphs or core_storage is not None)
+
     with torch.no_grad(), torch.cuda.device(torch_device):
+        # 1. Warm up every stage forward first so blockscaled GEMM plans and shared
+        # workspace sizing stabilize before numeric buffer registration and graph capture.
         for name, forward_mod in forwards.items():
             _seed_for_graph(name)
             with torch.cuda.stream(stream):
                 forward_mod()
                 forward_mod()
-            stream.synchronize()
+        stream.synchronize()
 
+        ws_ptr_after_warmup = (
+            None
+            if workspace_pool is None
+            else workspace_pool.buffer.untyped_storage().data_ptr()
+        )
+        register_numeric_buffers(
+            [
+                *buffer_dict.values(),
+                arena.memory_capacity,
+                *vision_state.numeric_tensors(),
+                *([] if workspace_pool is None else list(workspace_pool.numeric_tensors())),
+            ],
+            core_storage=core_storage,
+        )
+        register_module_numeric_buffers(
+            [
+                visual,
+                language_model,
+                transformer,
+                vae,
+                text_stage,
+                *vision_encoders.values(),
+                *denoise_modules.values(),
+                *decode_modules.values(),
+                *forwards.values(),
+            ],
+            core_storage=core_storage,
+        )
+
+        # 2. Capture every CUDA graph over static device buffers and frozen workspace storage.
+        for name, forward_mod in forwards.items():
+            _seed_for_graph(name)
             graph = capture_graph(retain_graphs=effective_retain)
             with torch.cuda.graph(graph, pool=graph_pool, stream=stream):
                 forward_mod()
@@ -1163,7 +1676,13 @@ def prepare_from_modules(
                 instantiate_graph(graph)
             graphs[name] = graph
 
-        # Reset mutable device state cleanly after warmup & capture.
+        if (
+            workspace_pool is not None
+            and workspace_pool.buffer.untyped_storage().data_ptr() != ws_ptr_after_warmup
+        ):
+            raise RuntimeError("quantization workspace buffer reallocated unexpectedly during CUDA graph capture")
+
+        # Reset mutable device state cleanly after warmup and capture.
         arena.backing.zero_()
         vision_state.clear()
         buffers.completion_records.zero_()
@@ -1207,7 +1726,7 @@ def prepare_from_modules(
         input_vocabulary=vocab_size,
         vision=dict(
             features_per_request=features_per_request,
-            max_images=max_images,
+            max_images=int(max_images),
             patches_per_feature=VISION_PATCHES_PER_FEATURE,
             patch_capacities=list(resolved_patch_caps),
             feature_slots=image_slots,
@@ -1240,6 +1759,8 @@ def prepare_from_modules(
         default_steps=params.steps,
         encoder_seq_len=encoder_seq_len,
         drop_idx=drop_idx,
+        max_images=int(max_images),
+        quantization=quantization,
     )
     server_config = diffusion_server_config(
         model_id=model_id,
@@ -1258,6 +1779,8 @@ def prepare_from_modules(
         "rank": 0,
         "world_size": 1,
         "device": config.device,
+        "quantization": quantization,
+        "max_images": int(max_images),
         "pages": 0,
         "page_tokens": 0,
         "page_bytes": 0,
@@ -1268,6 +1791,7 @@ def prepare_from_modules(
         "vision_feature_slots": image_slots,
         "vision_vit_bytes": vision_state.vit_features.nbytes,
         "vision_vae_bytes": vision_state.vae_latents.nbytes,
+        "operator_scratch_bytes": 0 if workspace_pool is None else workspace_pool.nbytes,
         "rgb_output_bytes": sum(t.nbytes for t in buffers.rgb_outputs.values()),
         "completion_output_bytes": buffers.completion_records.nbytes,
         "graphs": len(graphs),
@@ -1282,6 +1806,7 @@ def prepare_from_modules(
     session = DiffusionSession()
     session.freeze()
     rebuild_weights = declare_qwen_image_edit_weights(visual, language_model, transformer, vae)
+    extra_zero = () if workspace_pool is None else (workspace_pool.buffer,)
 
     return PreparedModel(
         device=config.device,
@@ -1293,7 +1818,7 @@ def prepare_from_modules(
         server_config=server_config,
         memory_report=memory_report,
         forwards=forwards,
-        export_zero_ranges=buffers.zero_ranges(),
+        export_zero_ranges=buffers.zero_ranges(extra_tensors=extra_zero),
         rebuild_weights=rebuild_weights,
         resources=(
             buffers,
@@ -1301,6 +1826,7 @@ def prepare_from_modules(
             language_model,
             transformer,
             vae,
+            *([] if workspace_pool is None else [workspace_pool]),
             text_stage,
             vision_encoders,
             denoise_modules,
@@ -1322,27 +1848,66 @@ def prepare(
     model_id: str = "Qwen/Qwen-Image-Edit-2509",
     served_model_name: str = RECIPE.served_model_name,
 ) -> PreparedModel:
-    """Load `Qwen/Qwen-Image-Edit-2509` from `snapshot` and prepare its captured CUDA graphs."""
+    """Stream `Qwen/Qwen-Image-Edit-2509` components from `snapshot` and capture its CUDA graphs."""
     snapshot_path = Path(snapshot)
+    params = config.parameters
+    quantization = params.quantization
+    torch_device = torch.device("cuda", config.device)
+    torch.cuda.set_device(torch_device)
+
     scheduler_config: dict[str, Any] | None = None
     sched_cfg_path = snapshot_path / "scheduler" / "scheduler_config.json"
     if sched_cfg_path.is_file():
         scheduler_config = json.loads(sched_cfg_path.read_text(encoding="utf-8"))
 
-    text_encoder = Qwen2_5_VLForConditionalGeneration.from_pretrained(
-        snapshot_path,
-        subfolder="text_encoder",
-        dtype=config.dtype,
+    text_encoder_dir = snapshot_path / "text_encoder"
+    transformer_dir = snapshot_path / "transformer"
+    vl_raw_cfg = json.loads((text_encoder_dir / "config.json").read_text(encoding="utf-8"))
+    dit_raw_cfg = json.loads((transformer_dir / "config.json").read_text(encoding="utf-8"))
+    text_cfg = vl_raw_cfg.get("text_config", vl_raw_cfg)
+    resolutions = resolution_specs_from_canvas(params.resolutions.parsed(), patch_stride=PATCH_STRIDE)
+    max_out_tokens = max((r.patch_tokens for r in resolutions), default=4096)
+    max_ref_tokens = max(
+        max((h // PATCH_STRIDE) * (w // PATCH_STRIDE) for w, h in VAE_REFERENCE_CANVASES),
+        max_out_tokens,
     )
-    if hasattr(text_encoder, "lm_head"):
-        delattr(text_encoder, "lm_head")
+    dit_inner_dim = int(dit_raw_cfg.get("num_attention_heads", 24)) * int(
+        dit_raw_cfg.get("attention_head_dim", 128)
+    )
+    workspace_pool = _build_quantization_workspace_pool(
+        quantization,
+        device=torch_device,
+        initial_bytes=_qwen_edit_workspace_initial_bytes(
+            max_tokens=max(2 * ENCODER_SEQ_LEN, max_out_tokens + VISION_MAX_IMAGES * max_ref_tokens),
+            max_hidden=max(
+                int(text_cfg.get("hidden_size", 3584)),
+                int(text_cfg.get("intermediate_size", 18944)),
+                dit_inner_dim * 4,
+            ),
+        ),
+        core_storage=core_storage,
+    )
+
+    text_encoder = load_qwen_edit_text_encoder_streaming(
+        text_encoder_dir,
+        device=torch_device,
+        dtype=config.dtype,
+        quantization=quantization,
+        workspace_pool=workspace_pool,
+        core_storage=core_storage,
+    )
     gc.collect()
 
-    transformer = QwenImageTransformer2DModel.from_pretrained(
-        snapshot_path,
-        subfolder="transformer",
-        torch_dtype=config.dtype,
+    transformer = load_qwen_edit_transformer_streaming(
+        transformer_dir,
+        device=torch_device,
+        dtype=config.dtype,
+        quantization=quantization,
+        workspace_pool=workspace_pool,
+        core_storage=core_storage,
     )
+    gc.collect()
+
     vae = AutoencoderKLQwenImage.from_pretrained(
         snapshot_path,
         subfolder="vae",
@@ -1352,7 +1917,7 @@ def prepare(
     processor_dir = snapshot_path / "processor"
     if not processor_dir.is_dir():
         processor_dir = snapshot_path / "tokenizer"
-    model_config_dir = snapshot_path / "text_encoder"
+    model_config_dir = text_encoder_dir
     if not (model_config_dir / "config.json").is_file():
         model_config_dir = processor_dir
 
@@ -1367,5 +1932,7 @@ def prepare(
         served_model_name=served_model_name,
         core_storage=core_storage,
         scheduler_config=scheduler_config,
+        workspace_pool=workspace_pool,
+        streamed_persistent=True,
         progress=progress,
     )
