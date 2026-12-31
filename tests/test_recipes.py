@@ -73,13 +73,15 @@ def test_recipe_modules_import_without_gpu_or_diffusers():
         "assert 'minimax-h3-image' in aliases()\n"
         "assert 'qwen-image-2.1-turbo' in aliases()\n"
         "assert 'qwen-image-edit-2509' in aliases()\n"
+        "assert 'wan2.2-ti2v-5b' in aliases()\n"
         "assert 'z-image-turbo' in aliases()\n"
-        "assert len(recipes()) == 6\n"
+        "assert len(recipes()) == 7\n"
         "assert resolve('cosmos3-super').checkpoint.repository == 'nvidia/Cosmos3-Super'\n"
         "assert resolve('cosmos3-super-t2i-4step').checkpoint.repository == 'nvidia/Cosmos3-Super-Text2Image-4Step'\n"
         "assert resolve('minimax-h3-image').checkpoint.repository == 'MiniMaxAI/MiniMax-H3-Image'\n"
         "assert resolve('qwen-image-2.1-turbo').checkpoint.repository == 'Qwen/Qwen-Image-2.1-Turbo'\n"
         "assert resolve('qwen-image-edit-2509').checkpoint.repository == 'Qwen/Qwen-Image-Edit-2509'\n"
+        "assert resolve('wan2.2-ti2v-5b').checkpoint.repository == 'Wan-AI/Wan2.2-TI2V-5B-Diffusers'\n"
         "assert resolve('z-image-turbo').checkpoint.repository == 'Tongyi-MAI/Z-Image-Turbo'\n"
         "forbidden = {'torch', 'diffusers', 'transformers', 'triton'}\n"
         "loaded = forbidden.intersection(sys.modules)\n"
@@ -97,6 +99,7 @@ def test_recipe_catalog_resolution_and_parameters():
         "qwen-image-2.1-turbo",
         "qwen-image-2.1",
         "qwen-image-edit-2509",
+        "wan2.2-ti2v-5b",
         "z-image-turbo",
     )
 
