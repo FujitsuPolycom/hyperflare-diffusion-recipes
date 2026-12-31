@@ -10,6 +10,7 @@ components for [Hyperflare](https://github.com/NVIDIA/hyperflare-inference)
 
 | Alias | Checkpoint | Modality | GPUs | Default steps |
 |---|---|---|---|---|
+| `acestep-v15-xl-turbo` | `ACE-Music/acestep-v15-xl-turbo-diffusers` | Text (+ optional lyrics) → 48 kHz stereo audio (`/v1/audio/speech`, BF16/MXFP8) | 1 | 8 (1–32) |
 | `cosmos3-super` | `nvidia/Cosmos3-Super` | Text + image → text + image (omni, MXFP8/BF16, CFG) | 1 | 35 (1–50) |
 | `cosmos3-super-t2i-4step` | `nvidia/Cosmos3-Super-Text2Image-4Step` | Text → text + image (omni, MXFP8/BF16) | 1 | 4 (fixed) |
 | `qwen-image-2.1-turbo` | `Qwen/Qwen-Image-2.1-Turbo` | Text → image | 1 | 8 (1–64) |

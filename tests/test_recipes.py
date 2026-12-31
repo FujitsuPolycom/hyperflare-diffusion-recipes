@@ -42,6 +42,9 @@ from hyperflare_diffusion_recipes.components.flow_matching import (
 from hyperflare_diffusion_recipes.components.preparation import prepare_diffusion_model
 from hyperflare_diffusion_recipes.parameters import PROMPT_ENCODER_JINJA, PROMPT_ENCODER_RAW_TEXT
 from hyperflare_diffusion_recipes.recipes import aliases, resolve
+from hyperflare_diffusion_recipes.recipes.acestep_v15.bootstrap import declare_acestep_weights
+from hyperflare_diffusion_recipes.recipes.acestep_v15.model import fold_oobleck_decoder_and_drop_encoder
+from hyperflare_diffusion_recipes.recipes.acestep_v15.recipe import AceStepParameters
 from hyperflare_diffusion_recipes.recipes.minimax_h3_image.bootstrap import declare_minimax_h3_image_weights
 from hyperflare_diffusion_recipes.recipes.minimax_h3_image.model import (
     MiniMaxH3ImageDecoder,
@@ -68,20 +71,22 @@ def test_recipe_modules_import_without_gpu_or_diffusers():
     script = (
         "import sys\n"
         "from hyperflare_diffusion_recipes.recipes import aliases, recipes, resolve\n"
+        "assert 'acestep-v15-xl-turbo' in aliases()\n"
         "assert 'cosmos3-super' in aliases()\n"
         "assert 'cosmos3-super-t2i-4step' in aliases()\n"
         "assert 'minimax-h3-image' in aliases()\n"
         "assert 'qwen-image-2.1-turbo' in aliases()\n"
         "assert 'qwen-image-edit-2509' in aliases()\n"
         "assert 'z-image-turbo' in aliases()\n"
-        "assert len(recipes()) == 6\n"
+        "assert len(recipes()) == 7\n"
+        "assert resolve('acestep-v15-xl-turbo').checkpoint.repository == 'ACE-Music/acestep-v15-xl-turbo-diffusers'\n"
         "assert resolve('cosmos3-super').checkpoint.repository == 'nvidia/Cosmos3-Super'\n"
         "assert resolve('cosmos3-super-t2i-4step').checkpoint.repository == 'nvidia/Cosmos3-Super-Text2Image-4Step'\n"
         "assert resolve('minimax-h3-image').checkpoint.repository == 'MiniMaxAI/MiniMax-H3-Image'\n"
         "assert resolve('qwen-image-2.1-turbo').checkpoint.repository == 'Qwen/Qwen-Image-2.1-Turbo'\n"
         "assert resolve('qwen-image-edit-2509').checkpoint.repository == 'Qwen/Qwen-Image-Edit-2509'\n"
         "assert resolve('z-image-turbo').checkpoint.repository == 'Tongyi-MAI/Z-Image-Turbo'\n"
-        "forbidden = {'torch', 'diffusers', 'transformers', 'triton'}\n"
+        "forbidden = {'torch', 'diffusers', 'transformers', 'triton', 'b12x'}\n"
         "loaded = forbidden.intersection(sys.modules)\n"
         "assert not loaded, f'unexpected heavy imports in recipe.py: {sorted(loaded)}'\n"
     )
@@ -91,6 +96,7 @@ def test_recipe_modules_import_without_gpu_or_diffusers():
 
 def test_recipe_catalog_resolution_and_parameters():
     assert aliases() == (
+        "acestep-v15-xl-turbo",
         "cosmos3-super",
         "cosmos3-super-t2i-4step",
         "minimax-h3-image",
@@ -99,6 +105,17 @@ def test_recipe_catalog_resolution_and_parameters():
         "qwen-image-edit-2509",
         "z-image-turbo",
     )
+
+    acestep = resolve("acestep-v15-xl-turbo")
+    assert acestep.recipe.name == "acestep_v15"
+    assert acestep.recipe.sampling_defaults is None
+    assert acestep.recipe.page_tokens == 0
+    assert acestep.checkpoint.repository == "ACE-Music/acestep-v15-xl-turbo-diffusers"
+    assert isinstance(acestep.recipe.parameters, AceStepParameters)
+    assert acestep.recipe.parameters.parsed_durations() == (30,)
+    assert acestep.recipe.parameters.steps == 8
+    assert acestep.recipe.parameters.quantization == "bf16"
+    assert acestep.recipe.parameters.prompt_encoder == PROMPT_ENCODER_JINJA
 
     minimax = resolve("minimax-h3-image")
     assert minimax.recipe.name == "minimax_h3_image"
@@ -143,7 +160,18 @@ def test_recipe_catalog_resolution_and_parameters():
     [
         (
             ["export", "--help"],
-            ("cosmos3-super-t2i-4step", "minimax-h3-image", "qwen-image-2.1-turbo", "qwen-image-edit-2509", "z-image-turbo"),
+            (
+                "acestep-v15-xl-turbo",
+                "cosmos3-super-t2i-4step",
+                "minimax-h3-image",
+                "qwen-image-2.1-turbo",
+                "qwen-image-edit-2509",
+                "z-image-turbo",
+            ),
+        ),
+        (
+            ["export", "acestep-v15-xl-turbo", "--help"],
+            ("ACE-Music/acestep-v15-xl-turbo-diffusers", "--durations", "--steps", "--quantization"),
         ),
         (
             ["export", "minimax-h3-image", "--help"],
@@ -726,4 +754,62 @@ def test_diffusion_recipes_declare_weights_cover_active_parameters():
         expected_tensors=mm_expected_without_denoisers,
         excluded_tensors=mm_excluded_without_denoisers,
     )
+
+    # 4. ACE-Step v1.5 XL Turbo: condition_encoder.silence_latent declared, vae.encoder dropped & weight_norm folded.
+    from diffusers.models.autoencoders.autoencoder_oobleck import AutoencoderOobleck
+    from diffusers.models.condition_embedders.condition_embedder_ace_step import AceStepConditionEncoder
+    from diffusers.models.transformers.ace_step_transformer import AceStepTransformer1DModel
+
+    ace_cond = AceStepConditionEncoder(
+        hidden_size=32,
+        intermediate_size=64,
+        text_hidden_dim=24,
+        timbre_hidden_dim=8,
+        num_lyric_encoder_hidden_layers=2,
+        num_timbre_encoder_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        head_dim=16,
+        sliding_window=4,
+    )
+    ace_dit = AceStepTransformer1DModel(
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        head_dim=16,
+        in_channels=24,
+        audio_acoustic_hidden_dim=8,
+        patch_size=2,
+        sliding_window=4,
+        encoder_hidden_size=32,
+        is_turbo=True,
+        model_version="turbo",
+    )
+    with torch.backends.mkldnn.flags(enabled=False):
+        ace_vae = AutoencoderOobleck(
+            encoder_hidden_size=16,
+            downsampling_ratios=[4, 6, 8, 10],
+            channel_multiples=[1, 1, 2, 2],
+            decoder_channels=8,
+            decoder_input_channels=8,
+            audio_channels=2,
+            sampling_rate=48000,
+        )
+    ace_excluded = {f"vae.encoder.{k}": p for k, p in ace_vae.encoder.named_parameters()}
+    fold_oobleck_decoder_and_drop_encoder(ace_vae)
+    ace_expected = {
+        **{f"qwen3.{k}": p for k, p in qwen3.named_parameters()},
+        **{f"cond.{k}": p for k, p in ace_cond.named_parameters()},
+        "cond.silence_latent": ace_cond.silence_latent,
+        **{f"dit.{k}": p for k, p in ace_dit.named_parameters()},
+        **{f"vae.decoder.{k}": p for k, p in ace_vae.decoder.named_parameters()},
+    }
+    _assert_weight_declaration_coverage(
+        declare_acestep_weights(qwen3, ace_cond, ace_dit, ace_vae),
+        expected_tensors=ace_expected,
+        excluded_tensors=ace_excluded,
+    )
+
 
